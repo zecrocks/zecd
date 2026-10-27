@@ -16,6 +16,14 @@ These apply to every method on this page.
   `getblockcount` reports, so `getblockcount() - blockheight + 1` agrees with the field. An
   expired unmined transaction reports `-1` (it can never confirm; Core's "conflicted" signal,
   so pollers terminate).
+- **A transaction a reorg dropped for good** (un-mined, and never included by the new chain)
+  has no known expiry: nothing fetches its raw transaction under `[sync] fetch_memos = false`,
+  and with memos on the fetch finds nothing. Since 0.9.0 such a transaction reads as unconfirmed
+  until 120 blocks after the height it was built for or first seen at, NU7's default expiry
+  delta, and then as expired (`-1`, and `abandoned: true` on a send entry). From NU7 on that is
+  the point at which the balance stops counting it; before NU7 the balance stops after 40
+  blocks, so history may show it unconfirmed for longer than the balance counts it, never
+  shorter. Before 0.9.0 one such transaction made every history RPC fail with `-1`.
 - **`time` / `timereceived`** are the block time once mined. For an unmined transaction they
   are the wall-clock time the wallet first saw it in the mempool, held in a transient
   in-memory map (never persisted; see [statelessness](../design/statelessness.md)), falling

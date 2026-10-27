@@ -16,7 +16,7 @@ Returns zecd's version and identity in Bitcoin Core's `getnetworkinfo` shape. Th
 {
   "version": 100,
   "subversion": "/zecd:0.1.0/",
-  "protocolversion": 170100,
+  "protocolversion": 170190,
   "localservices": "0000000000000000",
   "localservicesnames": [],
   "localrelay": false,
@@ -35,7 +35,7 @@ Returns zecd's version and identity in Bitcoin Core's `getnetworkinfo` shape. Th
 
 - `version`: zecd's own version in Core's numeric encoding (`major*10000 + minor*100 + patch`, derived from the crate version; `0.1.0` encodes to `100`).
 - `subversion`: `/zecd:<version>/`.
-- `protocolversion`: a hardcoded value (`170100`). zecd does not speak the P2P protocol, so this is a static snapshot, not a live number; it does not track zcashd's current `PROTOCOL_VERSION` (`170150`).
+- `protocolversion`: the ZIP 204 protocol version of the newest network upgrade this build schedules on the network: `170190` on mainnet and `170180` on testnet (NU7) as of 0.9.0. zecd does not speak the P2P protocol, so this says which consensus rules the build follows, not what a peer negotiated. Before 0.9.0 it was fixed at `170100` (NU5).
 - `connections` / `connections_out`: `1` while the Zebra upstream is reachable, else `0`. `connections_in` is always `0`.
 - `relayfee` / `incrementalfee`: the ZIP-317 marginal fee (0.00001 ZEC), as decimal ZEC.
 - `localservices`, `localservicesnames`, `localrelay`, `timeoffset`, `networks`, `localaddresses`: fixed inert values (no P2P stack behind them). `networkactive` is always `true`.

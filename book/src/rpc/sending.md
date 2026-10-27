@@ -97,6 +97,15 @@ cap. A proposal that exceeds it returns `-8` naming the count, and the two bundl
 are two. Consolidate with [`z_mergetoaddress`](async-operations.md#z_mergetoaddress), or raise
 the cap and send SIGHUP, which reloads it without a restart (since 0.8.0).
 
+**A send needs a caught-up wallet.** Every send first scans the wallet up to the chain tip,
+because its spend anchor and expiry derive from it. Since 0.9.0, a wallet more than
+[`[spend] max_send_catchup_blocks`](../configuration.md#spend) behind (default 100) fails the
+send at once with `-10`, naming the scanned height and the tip, instead of running the rest of
+a restore while the caller waits. Retry once [`waitforsync`](blockchain.md#waitforsync)
+reports the wallet caught up. If the chain moves under a send between proposing and building
+(an upgrade activates, or the expiry passes), it fails with `-4` and nothing is stored or
+broadcast; sending again builds against the new tip.
+
 **Common errors** (both methods; verified in the handlers and `src/error.rs`):
 
 | Code | When |
@@ -105,8 +114,9 @@ the cap and send SIGHUP, which reloads it without a restart (since 0.8.0).
 | -3 | Amount not a number or string; zero or unparseable amount (`Invalid amount`); negative or above 21,000,000 ZEC (`Amount out of range`); non-boolean `verbose` |
 | -5 | Unparseable address, or an address for the wrong network |
 | -6 | Insufficient spendable funds (see the enrichment above) |
-| -8 | `subtractfeefromamount`/`subtractfeefrom` or `fee_rate` engaged; privacy-policy rejection of a transparent-only recipient; `orchard_action_limit` exceeded |
-| -4 | Watch-only wallet (`Error: Private keys are disabled for this wallet`); other wallet-level build failures |
+| -8 | `subtractfeefromamount`/`subtractfeefrom` or `fee_rate` engaged; privacy-policy rejection of a transparent-only recipient; a TEX recipient (since 0.8.2: paying one takes two transactions, which zecd does not build); `orchard_action_limit` or `max_tx_bytes` exceeded; past NU7, over ZIP 218's shielded budget (330 actions, spends and outputs, 300 Sapling) |
+| -10 | The wallet is more than `[spend] max_send_catchup_blocks` behind the tip (since 0.9.0) |
+| -4 | Watch-only wallet (`Error: Private keys are disabled for this wallet`); the chain moved between proposing and building (since 0.9.0); other wallet-level build failures |
 | -13 | Passphrase-encrypted wallet is locked (`walletpassphrase` first) |
 | -18 | `/wallet/<name>` names no loaded wallet |
 | -26 | The Zebra node examined the transaction and rejected it |

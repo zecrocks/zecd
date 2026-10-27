@@ -106,10 +106,13 @@ Field notes:
   empty-with-zero-balance when the transaction carries no Sapling bundle, and omitted below
   v4. Spend/output descriptions carry the zcashd field set (`cv`, `anchor`, `nullifier`,
   `rk`, `proof`, `spendAuthSig`; `cmu`, `ephemeralKey`, `encCiphertext`, `outCiphertext`).
-- `orchard` is present on v5 transactions (empty `actions` with zero balance when there is
-  no bundle). A positive `valueBalance` is net value leaving the pool; for a fully-shielded
-  Orchard-to-Orchard send with no transparent outputs it equals the ZIP-317 fee (a
-  transparent recipient adds its amount on top).
+- `orchard` is present on v5 and later transactions (empty `actions` with zero balance when
+  there is no bundle). A positive `valueBalance` is net value leaving the pool; for a
+  fully-shielded Orchard-to-Orchard send with no transparent outputs it equals the ZIP-317 fee
+  (a transparent recipient adds its amount on top).
+- `ironwood` (since 0.8.2) is present on v6 transactions, in the same shape as `orchard`. A
+  post-NU6.3 send's payment and change ride the Ironwood bundle, so before 0.8.2 such a
+  transaction decoded with no shielded outputs at all.
 - `height` and `confirmations` appear when the mined height is known (from the wallet record
   or from Zebra); `confirmations` counts from the wallet's fully-scanned height.
   `blockhash`/`time`/`blocktime` come from the wallet's scanned-blocks table and are omitted

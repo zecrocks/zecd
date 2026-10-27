@@ -45,7 +45,7 @@ cargo install zecd                  # from crates.io
 The [release tarballs and `.deb` packages](guide/deployment.md) are prebuilt, reproducible
 static binaries for amd64 and arm64, and the [Docker stack](#docker-compose-quickstart) below
 brings up zecd and Zebra together. Building from source (including `cargo install`) needs
-Rust 1.91 or later since 0.8.0:
+Rust 1.97 or later since 0.9.0:
 
 ```sh
 git clone https://github.com/zecrocks/zecd && cd zecd
@@ -56,8 +56,8 @@ Always use `--release`: a debug build takes more than 20 seconds to prove a sing
 send. The same applies to `cargo install`, which builds in release mode by default.
 
 **Release candidates are opt-in.** `cargo install zecd` resolves to the newest *stable* release,
-so a pre-release has to be asked for by name (`cargo install zecd --version 0.9.0-rc1`). The
-same holds for a dependency: a `zecd = "0.8"` requirement will not pick up a `-rc`.
+so a pre-release has to be asked for by name (`cargo install zecd --version 0.9.0-rc5`). The
+same holds for a dependency: a `zecd = "0.9"` requirement will not pick up a `-rc`.
 
 ## Check the node is reachable
 
@@ -223,7 +223,7 @@ after that point holds ironwood notes. Regtest opts in via the `ZECD_REGTEST_NU6
 environment variable.
 
 Running it needs an ironwood-capable node; Zebra activates Ironwood at the network's activation
-height, and the compose stack pins `zfnd/zebra:6.3.0`.
+height, and the compose stack pins `zfnd/zebra:7.0.0`.
 
 Ironwood notes are received at **ordinary Orchard addresses**. Upstream models them as Orchard
 "V3" notes that reuse Orchard's keys, addresses, and note cryptography, so there is no ironwood
@@ -239,20 +239,43 @@ or ironwood-to-Orchard send is a turnstile crossing that reveals its amount on c
 
 ## NU7
 
-NU7 activates on **testnet at block 4,465,026**. Mainnet has no NU7 height yet.
+NU7 activates on **mainnet at block 3,543,405** (ZIP 259, expected around 2026-11-05) and has
+been active on **testnet since block 4,465,026**. Support for it is in **0.9.0**.
 
-Support for it is in **0.9.0-rc1**, a release candidate. From that block, transactions commit
-to the NU7 consensus branch id and keep the V6 format NU6.3 introduced. 0.8.1 and older build
-transactions that upgraded testnet nodes reject, so a testnet deployment needs 0.9.0-rc1 (or
-later) before that height, and a node that activates NU7 there. Like NU6.3, it is compiled in
-and activated by height; there is no flag. Mainnet deployments can stay on 0.8.1.
+From the activation block, transactions commit to the NU7 consensus branch id and keep the V6
+format NU6.3 introduced. 0.8.x and older build transactions that upgraded nodes reject, so every
+deployment needs 0.9.0 before that height, and a node that follows NU7: zebra 7.0.0 or zakura
+1.7.0. zebra 6.x stays on the old rules and forks off at the activation block. Like NU6.3, NU7
+is compiled in and activated by height; there is no flag.
 
-The 0.9.0-rc1 wallet database cannot be reopened by 0.8.1, so copy the data directory before
+What changes for a wallet once NU7 is active:
+
+- **Blocks arrive every 25 seconds instead of 75** (ZIP 218). Confirmation counts are unchanged,
+  so a given depth is reached three times as fast.
+- **A transaction expires 120 blocks after its target height**, not 40: the same 50 minutes at
+  the new block rate.
+- **A transaction may carry at most 330 shielded actions, spends and outputs** (300 Sapling).
+  A send over that budget fails with `-8` before proving, and `z_mergetoaddress` trims its
+  selection to fit. At the default [`orchard_action_limit`](configuration.md#spend) and
+  `max_tx_bytes` it never binds.
+- **A send the chain moved under fails with `-4`.** If an upgrade activates or the expiry passes
+  between proposing and building, nothing is stored or broadcast; sending again builds against
+  the new tip.
+
+**A node that did not upgrade is refused.** Before the activation height zecd logs a warning at
+connect, and `zecd chain-info` prints one. From the height on, the node's chain is a fork the
+network left, so the wallet stops scanning it: `/readyz` answers 503 with reason
+`upstream_not_upgraded`, and `/status` (`upstream_refusal`) and `getblockchaininfo.warnings`
+carry the explanation. zecd retries until the node is upgraded. In light mode there is no
+advance warning; the fork is caught at the first block past the height.
+
+The 0.9.0 wallet database cannot be reopened by 0.8.x, so copy the data directory before
 upgrading if you might go back. See [Upgrades](guide/operations.md#upgrades).
 
 Regtest opts in with `ZECD_REGTEST_NU7_HEIGHT`, which must be above
 `ZECD_REGTEST_NU63_HEIGHT` (zecd refuses to start otherwise: network upgrades activate in
 order).
+
 ## Where to go next
 
 - [Configuration](configuration.md): every TOML section and key, CLI flags, environment

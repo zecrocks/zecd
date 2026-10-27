@@ -283,9 +283,10 @@ data inside compact blocks. That arrived with the versioned lightwallet protocol
 0.5.0. zecd probes for it at connect and **refuses to run a transparent-enabled wallet against a
 server that does not advertise it**, rather than silently never discovering those receives.
 
-No released lightwalletd populates that advertisement yet, so in practice an operator who knows
-their server serves the data asserts it with `assume_transparent_in_compact_blocks = true`.
-Asserting it wrongly reintroduces exactly the silent-loss failure the probe prevents.
+lightwalletd 0.5.4 and later advertise it, so they need nothing set. Against 0.5.0 to 0.5.3,
+which serve the data without advertising it, an operator who knows their server serves it
+asserts it with `assume_transparent_in_compact_blocks = true`. Asserting it wrongly
+reintroduces exactly the silent-loss failure the probe prevents.
 Shielded-only wallets - the default - are unaffected.
 
 ### Cost: transparent spend detection

@@ -33,8 +33,8 @@ Chain and sync overview for the routed wallet.
 ```json
 {
   "chain": "main",
-  "blocks": 2913000,
-  "headers": 2913004,
+  "blocks": 3512847,
+  "headers": 3512851,
   "bestblockhash": "0000000001a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70819aabbcc",
   "difficulty": 1.0,
   "time": 1751599123,
@@ -43,6 +43,13 @@ Chain and sync overview for the routed wallet.
   "initialblockdownload": false,
   "size_on_disk": 0,
   "pruned": false,
+  "upgrades": {
+    "5ba81b19": { "name": "Overwinter", "activationheight": 347500, "status": "active" },
+    "...": "one entry per scheduled upgrade, oldest first",
+    "37a5165b": { "name": "NU6.3", "activationheight": 3428143, "status": "active" },
+    "77190ad9": { "name": "NU7", "activationheight": 3543405, "status": "pending" }
+  },
+  "consensus": { "chaintip": "37a5165b", "nextblock": "37a5165b" },
   "warnings": ""
 }
 ```
@@ -63,9 +70,19 @@ Chain and sync overview for the routed wallet.
   only a wallet ready to serve full history reports `false`.
 - `size_on_disk`: stub, always `0`.
 - `pruned`: always `false`.
-- `warnings`: always `""`.
+- `upgrades` (*new in 0.9.0*): zcashd's object, keyed by consensus branch id in lowercase hex,
+  each `{name, activationheight, status}` with `status` `"active"` from the activation height
+  on and `"pending"` before it. It is **this build's** schedule, the one every transaction zecd
+  builds commits to, so both backends answer identically; a lightwalletd reports no schedule of
+  its own.
+- `consensus` (*new in 0.9.0*): `{chaintip, nextblock}`, the branch ids in force at `headers`
+  and at the block after it.
+- `warnings`: `""`, except while the wallet refuses its upstream because the node never adopted
+  a network upgrade this build follows (since 0.9.0; see [NU7](../quickstart.md#nu7)). It then
+  carries the explanation.
 
-**vs Bitcoin Core**: same field names and types for everything emitted. Core master
+**vs Bitcoin Core**: same field names and types for every field Core also has; `upgrades` and
+`consensus` are zcashd's. Core master
 additionally emits `bits`, `target`, `chainwork`, and prune details, which have no light
 wallet equivalent; Core master also returns `warnings` as an array of strings unless
 `-deprecatedrpc=warnings` is set, while zecd keeps the classic string form. Semantics differ:
@@ -73,9 +90,9 @@ Core's `blocks` is validated chain height, zecd's is the wallet's scanned height
 `initialblockdownload` covers the enhancement backlog as well as the scan.
 
 **vs zcashd**: zcashd has no `initialblockdownload` field; it emits the inverted
-`initial_block_download_complete` plus `estimatedheight`, and Zcash-specific
-`commitments`, `valuePools`, `upgrades`, and `consensus` blocks that zecd does not. zecd
-keeps Bitcoin Core's shape instead.
+`initial_block_download_complete` plus `estimatedheight`, and Zcash-specific `commitments` and
+`valuePools` blocks that zecd does not. zecd keeps Bitcoin Core's shape, plus zcashd's
+`upgrades` and `consensus` since 0.9.0.
 
 ## getblockcount
 

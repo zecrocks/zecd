@@ -64,6 +64,24 @@ seed, database, and directory, addressed bitcoind-style at `POST /wallet/<name>`
 [multiwallet routing](rpc/index.md)). Note the constraint that at most one loaded wallet may
 hold spending keys; the rest must be [watch-only](guide/watch-only.md).
 
+## Cold sync of a large wallet slows as the chain grows
+
+The per-block cost of a from-birthday sync keeps rising over a long history, because a query in
+the wallet crates lacks an index. A wallet with a deep history and an old birthday takes
+correspondingly longer to restore. Workaround: give a restore the latest birthday you can
+justify, since every block below it is skipped.
+
+## Memo backfill on a large wallet can take hours
+
+With `[sync] fetch_memos = true` (the default), every received transaction is fetched once
+after the block scan to read its memo, and storing each result costs time that grows with the
+wallet's history: about 379 ms per transaction was measured on a testnet wallet with 111,000 to
+backfill. Until it finishes, the default `readiness = "synced"` holds `/readyz` at 503 with
+`reason="enhancing"`, although balances are already current. Workarounds: a deployment that
+never reads memos sets `fetch_memos = false`; one that does sets
+[`readiness = "scanned"`](guide/operations.md#monitoring-and-alerting) and reads history only
+up to [`getwalletinfo.enhanced_through`](rpc/wallet-addresses.md#getwalletinfo).
+
 ## Per-wallet send throughput is one actor
 
 Sends to one wallet serialize on its single-writer actor (the `cs_wallet` analog), so

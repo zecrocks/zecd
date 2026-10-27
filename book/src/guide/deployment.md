@@ -44,12 +44,12 @@ docker compose -f docker-compose.yml -f docker-compose.mainnet.yml up -d
 
 Three things to change before trusting the stack with real funds:
 
-- **Pin Zebra.** The compose file pins `zfnd/zebra:6.3.0` for both networks, which activates
-  Ironwood (NU6.3) at the network's activation height (see Zebra's source and release notes). The
-  tag is an example. Pin to a release you have verified; Zebra's flags can vary between versions.
-  On testnet, past NU7's activation (block 4,465,026) both the node and zecd must support NU7;
-  see [NU7](../quickstart.md#nu7).
-  (Zebra tags have no `v` prefix.)
+- **Pin Zebra.** The compose file pins `zfnd/zebra:7.0.0` for both networks, which follows
+  NU7 (mainnet block 3,543,405, testnet block 4,465,026). zebra 6.x cannot follow either chain
+  past NU7, so a node on it must be upgraded before then; see [NU7](../quickstart.md#nu7).
+  zebra 7 migrates its state database on first start, and going back to 6.x needs a full
+  resync. The tag is an example. Pin to a release you have verified; Zebra's flags can vary
+  between versions. (Zebra tags have no `v` prefix.)
 - **Set a real RPC password.** The shipped configs use `password = "CHANGE-ME"`. On
   mainnet zecd refuses to start while the `[rpc]` password is still that placeholder
   (case-insensitive): the RPC credential is spend authority. On testnet it starts, but
@@ -212,10 +212,10 @@ What `/readyz` means is a deployment choice, `[health] readiness`:
   incomplete history.
 - `"scanned"` (new in 0.6.4): connected and within `max_scan_lag` of the tip, without the
   drained-backlog term. Balances and note spendability are current in this state, since
-  both come from the block scan; only history completeness lags. Use it when a wallet holds
-  many transparent UTXOs and sends regularly, where the backlog term makes `/readyz` flap
-  after routine sends and takes a working node out of rotation. See the
-  [operations runbook](operations.md#monitoring-and-alerting).
+  both come from the block scan; only history completeness lags. Use it for a large wallet
+  whose memo backfill would otherwise hold readiness back for hours. Before 0.9.0 it was also
+  the answer to a wallet with many transparent UTXOs whose backlog made `/readyz` flap after
+  routine sends. See the [operations runbook](operations.md#monitoring-and-alerting).
 - `"connected"`: ready as soon as the backend is connected and its chain tip is past the
   wallet's birthday (a sanity check that zecd is talking to the right, live network). Does
   not wait for the wallet scan at all, so RPC clients can reach zecd while it catches up.
@@ -264,10 +264,13 @@ after a restore or an upgrade with a long offline gap, prefer `readiness = "conn
 generous readiness budget, since in the default `"synced"` mode a catching-up wallet answers
 503 until it reaches the tip and finishes backfilling memos.
 
-## Allocator: why the images use mimalloc-secure
+## Allocator: why the images use hardened mimalloc
 
-Both images build with `--features mimalloc-secure`. The static-musl binaries would
-otherwise use musl's default allocator, which serializes on a lock under Orchard proving's
+Both images run on hardened mimalloc (MI_SECURE). The arm64 image builds with
+`--features mimalloc-secure`. Since 0.9.0 the amd64 image does not: StageX's musl ships
+hardened mimalloc as its `malloc`, so the binary gets it from libc, and linking the crate as
+well put a second copy beside it. The static-musl binaries would otherwise use musl's default
+allocator, which serializes on a lock under Orchard proving's
 multi-threaded allocation churn: roughly 80x more futex syscalls per proof than mimalloc,
 measured as about a 10% cost per shielded send on bare metal and several times worse in
 syscall-expensive sandboxes (gVisor, nested virtualization, some CI). The `-secure`

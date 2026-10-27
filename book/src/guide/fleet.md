@@ -104,7 +104,7 @@ cannot sign. Every read that reports a wallet's own money, history or addresses 
 that wallet's account, so a wallet never sees its shard-mates' funds.
 
 A watch-only daemon builds no Sapling prover and, when no loaded wallet can spend, does not
-warm the Orchard proving keys either.
+warm the Orchard proving key either.
 
 ## Readiness after onboarding
 

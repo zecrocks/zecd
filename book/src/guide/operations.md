@@ -164,7 +164,7 @@ zecd serves unauthenticated probes on a separate port (default 9233) when `[heal
 |---|---|
 | `GET /healthz` | Liveness. `200 ok` while the process runs. |
 | `GET /readyz` | Readiness, 200/503, gated by `[health] readiness`. |
-| `GET /status` | JSON snapshot: per-wallet sync state, active upstream endpoint, `conn_state` (`down` \| `syncing` \| `ready`), `pending_enhancements`, `locked`, and since 0.8.0 `sync_totals` and `enhance_totals`. |
+| `GET /status` | JSON snapshot: per-wallet sync state, active upstream endpoint, `conn_state` (`down` \| `syncing` \| `ready`), `pending_enhancements`, `locked`, since 0.8.0 `sync_totals` and `enhance_totals`, and since 0.9.0 `upstream_refusal`: the explanation, while the wallet refuses a node that missed a network upgrade. |
 
 **Where sync time goes** (since 0.8.0). `/status` carries two cumulative per-wallet objects, so
 a slow restore can be attributed to the upstream or to this host from one read:
@@ -186,9 +186,10 @@ Readiness modes, strictest first:
   backfilling memos.
 - `"scanned"` (new in 0.6.4): connected and within `max_scan_lag` of the tip, without the
   empty-backlog term. Balances and note spendability come from the block scan and are
-  current in this state; only history completeness lags. Choose it for a deployment that
-  sends regularly from a wallet holding many transparent UTXOs, where the strict mode's
-  backlog term flaps readiness after routine sends (see below).
+  current in this state; only history completeness lags. Choose it for a large wallet whose
+  memo backfill takes hours (see [Limitations](../limitations.md)), or, before 0.9.0, for a
+  wallet holding many transparent UTXOs whose backlog flapped readiness after routine sends
+  (see below).
 - `"connected"`: ready once the backend is connected and its tip is past the wallet's
   birthday. Does not wait for the scan at all, so readiness never flaps during a long
   catch-up; reads may lag the tip arbitrarily.
@@ -198,6 +199,7 @@ A 503 body carries a `reason`. Route alerts on it:
 | `reason` | Meaning | Action |
 |---|---|---|
 | `upstream_down` | Zebra unreachable | Page someone. |
+| `upstream_not_upgraded` | The node never adopted a network upgrade this build follows, and the upgrade is in force (since 0.9.0; see [NU7](../quickstart.md#nu7)). The wallet does not scan the node's chain past the activation height | Upgrade the node. zecd reconnects on its own. |
 | `actor_down` | A wallet's writer actor died | Restart the process. |
 | `enhancing` | Scanned to tip, still backfilling memos (`"synced"` mode only; `"scanned"` and `"connected"` stay ready) | Wait; watch `pending_enhancements` trend to zero. If it recurs after ordinary sends rather than after a restore, see the note below. |
 | `syncing` | Normal block catch-up | Wait. |
@@ -213,7 +215,12 @@ backlog drains, `conn_state` stays `syncing`, `getwalletinfo.scanning` and
 `reason="enhancing"`. Watch `/status` `pending_enhancements`; if it drains slowly, check that
 Zebra's `getrawtransaction` is fast.
 
-> **The backlog is not restore-only.** A wallet holding many transparent UTXOs re-emits its
+> **Fixed in 0.9.0.** The wallet no longer services or counts the spend searches described
+> below. The block scan already finds those spends on both backends, so a synced wallet's
+> backlog settles at zero. Ephemeral-address checks are still serviced and counted. The rest of
+> this note describes 0.8.x and earlier.
+>
+> **The backlog was not restore-only.** A wallet holding many transparent UTXOs re-emits its
 > recurring spend-search requests every time the chain tip advances past an unspent output's
 > observed height, so `pending_enhancements` rises transiently after ordinary sends and new
 > blocks, in steady state, on a wallet that has been synced for weeks. Under the default
@@ -443,6 +450,7 @@ behind it. Measured against an address paid in every block, a send waited 109 se
 **Fixed in 0.6.4**, which skips transactions already recorded as mined. Nothing about the
 configuration changes and no action is needed beyond upgrading. It matters most to deposit
 and payout addresses, which are exactly the ones that accumulate outputs on a single address.
+Since 0.9.0 the spend searches are not run at all: the block scan finds those spends.
 
 If sends are still slow after upgrading, the cause is elsewhere: check that the node's
 `getrawtransaction` is fast (the same dependency the enhancement backlog has), and check
@@ -505,11 +513,20 @@ the dry run tells you it is coming.
 Every 0.7.0 configuration key and response shape still resolves as it did, and every new key
 defaults to the previous behaviour.
 
-**Upgrading onto 0.9.0-rc1** (a release candidate, needed on testnet past NU7; see
-[NU7](../quickstart.md#nu7)): the wallet database gains two migrations on first start that
-0.8.1 does not know, so a database 0.9.0-rc1 has opened cannot be reopened by 0.8.1. **Copy the
-data directory first** if you might need to go back. No configuration key, RPC or response
-shape changes.
+**Upgrading onto 0.9.0** is required before NU7 activates (mainnet block 3,543,405; see
+[NU7](../quickstart.md#nu7)). What changes under an existing deployment:
+
+- The node must follow NU7: zebra 7.0.0 or zakura 1.7.0. Upgrade it first; zecd refuses a node
+  that missed the upgrade once the upgrade is in force, and warns about one before that.
+- The wallet database migrates on first start, and 0.8.x cannot open the result. Going back
+  means `zecd rescan` with the older binary. **Copy the data directory first** if you might
+  need to.
+- An empty RPC password, or an `[rpc] auth` line minted for the empty password, now refuses
+  to start (also in 0.8.2). Set a password before upgrading.
+- A send made while the wallet is more than 100 blocks behind the tip fails at once with `-10`
+  instead of waiting for the scan; see [`[spend] max_send_catchup_blocks`](../configuration.md#spend).
+- The wallet's own change becomes spendable at its 4th confirmation by default, not its 3rd.
+- Building from source needs Rust 1.97. Binary and package users are unaffected.
 
 Downgrades across DB migrations are not supported. If you need a rollback path, stop the
 daemon and snapshot the datadir first. The worst case of a lost datadir is a from-seed

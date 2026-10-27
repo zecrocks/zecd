@@ -36,7 +36,10 @@ An incoming mempool payment is visible immediately: `getunconfirmedbalance`,
 zecd's `getrawmempool` poller. But a received note must mine and reach the confirmation
 minimum before it is spendable. The default policy is [ZIP
 315](https://zips.z.cash/zip-0315)'s: 3 confirmations for the wallet's own change and
-for every output of a transaction it authored, 10 for third-party payments (roughly 12.5 minutes at 75-second blocks). `[spend]
+for every output of a transaction it authored, 10 for third-party payments. Since 0.9.0 the
+spend anchor sits 3 blocks behind the tip, so the wallet's own outputs become spendable at
+their 4th confirmation. Ten confirmations take about 12.5 minutes at 75-second blocks and about
+4 minutes once NU7's 25-second blocks are active. `[spend]
 trusted_confirmations` / `untrusted_confirmations` tune it wallet-wide (see
 [configuration](configuration.md)).
 

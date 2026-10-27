@@ -125,14 +125,17 @@ the wallet reports `getwalletinfo.scanning: true`, `/readyz` returns 503 with
 `reason: "enhancing"` in synced mode, and `/status` shows the number. "Scanned to tip" is not
 "ready to serve full history"; see [operations](../guide/operations.md) for monitoring it.
 
-The count is of *distinct* outstanding requests. The upstream query that generates the
-recurring transparent spend-search requests joins its per-UTXO queue to received outputs on
-transaction id alone, so a transaction with k unspent wallet outputs yields k identical
-requests per queue row; deduplicating is what keeps the published count meaningful and stops
-the drain servicing the same request repeatedly within one batch. Because those requests
-re-emit whenever the tip passes an output's observed height, the backlog also rises in steady
-state on a wallet holding many transparent UTXOs, not only during a restore, which is what
-`readiness = "scanned"` exists for.
+The count is of *distinct* outstanding requests. The upstream query that generates
+transparent-history requests joins its per-UTXO queue to received outputs on transaction id
+alone, so a transaction with k unspent wallet outputs yields k identical requests per queue
+row; deduplicating is what keeps the published count meaningful and stops the drain servicing
+the same request repeatedly within one batch.
+
+Since 0.9.0 the drain skips the wallet layer's transparent **spend searches** and leaves them
+out of the count. The wallet layer re-emits one for every unspent transparent output each time
+the tip moves, so before 0.9.0 a wallet holding many transparent UTXOs saw its backlog rise in
+steady state, not only during a restore. The block scan already finds those spends on both
+backends. Ephemeral-address checks are still serviced and counted.
 
 ## Mempool poller (0-conf)
 
@@ -176,9 +179,9 @@ a no-op; best-effort (an unreachable upstream falls back to the last-scanned hei
 
 **Cached Orchard proving key.** With `[spend] cache_proving_key` (on by default), sends run
 through the PCZT roles with an `orchard::circuit::ProvingKey` shared by `Arc` across all
-actors. Since 0.8.0 the Zakura Common crates also cache the keys process-wide on the fused
+actors. Since 0.8.0 the Zakura Common crates also cache the key process-wide on the fused
 path (flag off), so neither path rebuilds a key per transaction; the flag now chooses only
-whether the keys are warmed at startup and whether `pipeline_proving` can engage. Key
+whether the key is warmed at startup and whether `pipeline_proving` can engage. Key
 generation takes well under a second, and is skipped at startup when no loaded wallet can
 spend. Proving runs under `tokio::task::block_in_place`, so it does not stall the async
 runtime, but it does hold the actor.

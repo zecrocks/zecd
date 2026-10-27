@@ -42,14 +42,17 @@ The primary image is a multi-stage build on [StageX](https://stagex.tools) base 
   source on both targets (a StageX `core-ca-certificates` stage on amd64, the pinned Alpine
   builder base on arm64), so it is a pinned input like every other and does not weaken the
   bit-for-bit guarantee.
-- The build enables `--features mimalloc-secure`. musl's default allocator (`malloc-ng`)
-  contends under Orchard proving's multi-threaded (rayon) allocation churn: roughly 80x more
-  futex syscalls than mimalloc, costing about 10% per shielded send on bare metal and
-  several times that in syscall-expensive sandboxes (gVisor, nested virtualization, some
-  CI). mimalloc restores glibc-level performance; the `-secure` variant (MI_SECURE: guard
-  pages, canary free-lists) adds back the heap-exploitation mitigations that replacing
-  `malloc-ng` would otherwise drop, for under 4% on the proving path. Native glibc dev
-  builds leave the feature off.
+- The allocator is hardened mimalloc (MI_SECURE: guard pages, canary free-lists). musl's own
+  allocator (`malloc-ng`) contends under Orchard proving's multi-threaded (rayon) allocation
+  churn: roughly 80x more futex syscalls than mimalloc, costing about 10% per shielded send on
+  bare metal and several times that in syscall-expensive sandboxes (gVisor, nested
+  virtualization, some CI). mimalloc restores glibc-level performance, and the hardened
+  variant keeps the heap-exploitation mitigations that replacing `malloc-ng` would otherwise
+  drop, for under 4% on the proving path. Since 0.9.0 the amd64 build takes it from StageX's
+  musl, which ships it as `malloc`, and does **not** enable `--features mimalloc-secure`:
+  linking the crate as well put a second, different mimalloc beside it, and the binary crashed
+  at startup. The arm64 build, on a stock musl, enables the feature. Native glibc dev builds
+  leave it off.
 
 `.dockerignore` is an allowlist (`Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `src`,
 `zecd.example.toml`, and the three license files), so the build context, and therefore the
@@ -74,11 +77,11 @@ now. For ARM, `Dockerfile.arm64` produces the same output shape (a static
 `aarch64-unknown-linux-musl` binary in a bare `scratch` runtime, same user, datadir, ports,
 and entrypoint) from the musl-native `rust:alpine` official image, with everything pinned:
 
-- the base image by digest (`rust:1.96.0-alpine3.24@sha256:...`);
+- the base image by digest (`rust:1.97.1-alpine3.24@sha256:...`);
 - the C/C++/protoc toolchain to **exact apk versions** (`gcc`, `g++`, `musl-dev`,
   `binutils`, `make`, `protoc`, `protobuf-dev`), so apk cannot silently resolve a newer
   compiler that changes the emitted machine code;
-- the Rust toolchain via `RUSTUP_TOOLCHAIN=1.96.0`, overriding `rust-toolchain.toml`'s
+- the Rust toolchain via `RUSTUP_TOOLCHAIN=1.97.1`, overriding `rust-toolchain.toml`'s
   floating `channel = "stable"`;
 - the same determinism knobs as amd64 (`SOURCE_DATE_EPOCH=1`, `CARGO_INCREMENTAL=0`,
   `codegen-units=1`, `+crt-static`, `--build-id=none`, fixed build path) and

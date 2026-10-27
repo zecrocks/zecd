@@ -69,7 +69,7 @@ Send to one or more recipients asynchronously. Returns an opid immediately; the 
 
 | `fromaddress` | Funds the send from |
 |---|---|
-| a unified or Sapling address of this wallet | the account's shielded notes |
+| a unified or Sapling address of this wallet | the account's notes in the pools that address's receivers can hold (since 0.8.2): Sapling for a Sapling address or Sapling-only UA, Orchard and Ironwood for an Orchard-only UA, every shielded pool for a UA with both |
 | a bare transparent address of this wallet | that address's non-coinbase UTXOs only |
 | `ANY_TADDR` | any of the account's non-coinbase transparent UTXOs |
 | `ANY_SAPLING` | the account's Sapling notes only (*new in 0.8.0*) |
@@ -88,9 +88,11 @@ other pool. Transparent **coinbase** is never selected here; it is
 [`z_shieldcoinbase`](#z_shieldcoinbase)'s alone, because consensus forbids a transparent output
 in a transaction spending it.
 
-Shielded coin control is per *account*, not per address: notes are account-scoped, so a shielded
-`fromaddress` names the account and any of the wallet's shielded addresses selects the same
-notes.
+Shielded coin control is per *account* and pool, not per address: notes are account-scoped, so
+two of the wallet's addresses with the same receiver types select the same notes. Before 0.8.2
+any shielded `fromaddress` selected the whole account, so a send from a Sapling address could
+spend Orchard and Ironwood notes. A shortfall in the selected pools is `-6`, never a top-up from
+another pool.
 
 **Parameters**
 
@@ -139,7 +141,7 @@ it hit, before anything is proved.
 | -1 | `fromaddress` missing or null |
 | -3 | `fromaddress`, `minconf`, or a `memo` field is the wrong JSON type |
 | -5 | `fromaddress` undecodable, not this wallet's, or a Unified Address with inconsistently spliced receivers |
-| -8 | `ANY_SPROUT`; `amounts` missing or not an array; empty `amounts`; unknown key or missing `address`/`amount` in an entry; duplicate recipient; non-hex or over-512-byte memo; memo on a transparent recipient; explicit `fee`; unknown `privacyPolicy`; transparent recipient under `FullPrivacy`/`AllowRevealedAmounts` |
+| -8 | `ANY_SPROUT`; a TEX recipient (since 0.8.2); `amounts` missing or not an array; empty `amounts`; unknown key or missing `address`/`amount` in an entry; duplicate recipient; non-hex or over-512-byte memo; memo on a transparent recipient; explicit `fee`; unknown `privacyPolicy`; transparent recipient under `FullPrivacy`/`AllowRevealedAmounts` |
 | -4 | transparent `fromaddress`/`ANY_TADDR` under a policy below `AllowRevealedSenders`; transparent source with an all-transparent recipient set below `AllowFullyTransparent`; the wallet already has 16 unfinished operations (back-pressure); or the payment set is not a valid transaction request |
 
 **vs Bitcoin Core**: no equivalent; Core has no asynchronous RPC model. The synchronous
@@ -318,7 +320,7 @@ with [`z_sendmany`](#z_sendmany) and [`z_shieldcoinbase`](#z_shieldcoinbase).
 | an own t-address | That address's non-coinbase UTXOs. Several may be listed. |
 | `"ANY_SAPLING"` | The account's Sapling notes. |
 | `"ANY_ORCHARD"` | The account's Orchard **and Ironwood** notes. A zecd extension: zcashd's wildcard set predates Orchard, and post-NU6.3 an Orchard receiver holds Ironwood notes, so one wildcard spans the family. |
-| an own shielded or unified address | The **account's** notes across every pool it can hold. Notes are account-scoped, so per-address shielded coin control does not exist here, exactly as with `z_sendmany`'s `fromaddress`. |
+| an own shielded or unified address | The **account's** notes in the pools that address's receivers can hold (since 0.8.2), as with `z_sendmany`'s `fromaddress`. Notes are account-scoped, so per-address shielded coin control does not exist. |
 
 Mixing a transparent and a shielded source in one call is `-8`. **This is the one documented
 divergence from zcashd**, whose t+z merge predates zecd's one-source-per-send model; two calls
