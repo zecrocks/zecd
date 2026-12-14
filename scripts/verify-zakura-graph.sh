@@ -47,6 +47,9 @@ FORBIDDEN = {
     "zcash_script",
     # zakura-core/wallet-libraries (the wallet layer).
     "zcash_client_backend", "zcash_client_sqlite", "pczt",
+    # The 0.2 wallet layer takes `shardtree` as the `zcashlabs-shardtree` package, whose
+    # `ShardTreeError` is in its public API, so the crates.io original must not appear.
+    "shardtree",
 }
 
 metadata = json.load(open(sys.argv[1]))
