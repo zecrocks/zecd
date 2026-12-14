@@ -4616,7 +4616,7 @@ impl WalletActor {
         account_id: AccountUuid,
     ) -> Option<zcash_transparent::keys::ExternalIvk> {
         let account = self.db_data.get_account(account_id).ok()??;
-        account.uivk().transparent().clone()
+        account.uivk().p2pkh().cloned()
     }
 
     /// Accept a view wallet into this shard, for import on the next connected pass.
@@ -9667,9 +9667,11 @@ mod tests {
             )
             .unwrap();
         let orchard_dest = Address::Unified(
-            UnifiedAddress::from_receivers(ua.orchard().cloned(), None, None).unwrap(),
+            UnifiedAddress::from_receivers(ua.orchard().cloned(), None, None, None, None)
+                .unwrap()
+                .into(),
         );
-        let sapling_dest = Address::Sapling(ua.sapling().cloned().unwrap());
+        let sapling_dest = Address::Sapling(Box::new(ua.sapling().cloned().unwrap()));
 
         assert_eq!(
             merge_shielded_destination_pool(&orchard_dest, true).unwrap(),
@@ -9686,7 +9688,7 @@ mod tests {
         );
         // A dual UA resolves to the Orchard-family side (delivery precedence).
         assert_eq!(
-            merge_shielded_destination_pool(&Address::Unified(ua), true).unwrap(),
+            merge_shielded_destination_pool(&Address::Unified(Box::new(ua)), true).unwrap(),
             PoolType::IRONWOOD
         );
     }
@@ -9717,7 +9719,7 @@ mod tests {
             )
             .unwrap()
             .0;
-        let shielded = Address::Unified(shielded).to_zcash_address(&net);
+        let shielded = Address::Unified(Box::new(shielded)).to_zcash_address(&net);
         let pay = |a: &zcash_address::ZcashAddress| {
             Payment::without_memo(a.clone(), Zatoshis::const_from_u64(10_000_000))
         };
@@ -10028,11 +10030,13 @@ mod tests {
         let (ua, _) = ufvk.find_address(DiversifierIndex::new(), both).unwrap();
 
         // Three recipient shapes built from that one address's receivers.
-        let sapling_only = Address::Sapling(ua.sapling().cloned().unwrap());
+        let sapling_only = Address::Sapling(Box::new(ua.sapling().cloned().unwrap()));
         let orchard_only = Address::Unified(
-            UnifiedAddress::from_receivers(ua.orchard().cloned(), None, None).unwrap(),
+            UnifiedAddress::from_receivers(ua.orchard().cloned(), None, None, None, None)
+                .unwrap()
+                .into(),
         );
-        let dual = Address::Unified(ua.clone());
+        let dual = Address::Unified(Box::new(ua.clone()));
 
         // A one-payment request paying `addr` 1 ZEC.
         let request_to = |addr: &Address| {

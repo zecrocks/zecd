@@ -749,7 +749,7 @@ mod tests {
     /// statuses - the detector must never cry wolf on a chain this build fully understands.
     #[test]
     fn all_known_upgrades_are_supported() {
-        let mut map = map_through(&ZNetwork::Main, NetworkUpgrade::Nu7);
+        let mut map = map_through(&ZNetwork::Main, NetworkUpgrade::Nu8);
         for (u, status) in map.iter_mut().zip(
             [UpgradeStatus::Active, UpgradeStatus::Pending]
                 .into_iter()
@@ -853,6 +853,7 @@ mod tests {
             nu6_2: h(4),
             nu6_3: h(8),
             nu7: None,
+            nu8: None,
         });
         let i = info(
             vec![
@@ -911,7 +912,7 @@ mod tests {
     /// report carries this build's height so an operator can see the disagreement.
     #[test]
     fn a_known_upgrade_at_a_different_height_is_reported_with_both_heights() {
-        let mut map = map_through(&ZNetwork::Main, NetworkUpgrade::Nu7);
+        let mut map = map_through(&ZNetwork::Main, NetworkUpgrade::Nu8);
         for u in map.iter_mut().filter(|u| u.branch_id == KNOWN_NU6) {
             u.activation_height = Some(2_726_401);
         }
@@ -1095,7 +1096,7 @@ mod tests {
     /// healthy current map reports nothing with the tip anywhere.
     #[test]
     fn upgrades_below_the_upstream_horizon_are_not_reported_missing() {
-        let mut map = map_through(&ZNetwork::Main, NetworkUpgrade::Nu7);
+        let mut map = map_through(&ZNetwork::Main, NetworkUpgrade::Nu8);
         map.retain(|u| u.name != "NU6.1");
         let i = ServerInfo {
             tip_height: Some(3_600_000),

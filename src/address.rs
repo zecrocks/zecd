@@ -138,7 +138,9 @@ pub fn single_receiver_for_pool<P: Parameters>(params: &P, s: &str, pool: i64) -
         3 | 4 => match &addr {
             Address::Unified(ua) => ua
                 .orchard()
-                .and_then(|orch| UnifiedAddress::from_receivers(Some(*orch), None, None))
+                .and_then(|orch| {
+                    UnifiedAddress::from_receivers(Some(*orch), None, None, None, None)
+                })
                 .map(|single| single.encode(params)),
             _ => None,
         },
@@ -204,7 +206,10 @@ pub fn issued_encoding<P: Parameters>(
     let sapling = ua.sapling().filter(|_| keep(Receiver::Sapling)).copied();
     // The transparent receiver is dropped unconditionally: a `ReceiverSet` is shielded-only, and
     // zecd hands its transparent receivers out bare rather than inside a unified address.
-    UnifiedAddress::from_receivers(orchard, sapling, None).map(|ua| ua.encode(params))
+    // Address Expiry metadata is kept: narrowing the receivers must not lengthen the address's
+    // validity.
+    UnifiedAddress::from_receivers(orchard, sapling, None, ua.expiry_height(), ua.expiry_time())
+        .map(|ua| ua.encode(params))
 }
 
 /// Take a Unified Address apart into its receivers, each re-encoded on its own, keyed by
@@ -232,7 +237,7 @@ pub fn unified_receivers<P: Parameters>(
         out.push(("sapling", s.encode(params)));
     }
     if let Some(o) = ua.orchard() {
-        if let Some(single) = UnifiedAddress::from_receivers(Some(*o), None, None) {
+        if let Some(single) = UnifiedAddress::from_receivers(Some(*o), None, None, None, None) {
             out.push(("orchard", single.encode(params)));
         }
     }

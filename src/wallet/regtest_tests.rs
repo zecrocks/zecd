@@ -350,8 +350,10 @@ fn is_mine_attributes_unrecorded_addresses_via_viewing_key() {
     let all_ua = uivk
         .address(far, UnifiedAddressRequest::ALLOW_ALL)
         .expect("derive all-pools UA");
-    let sapling_addr =
-        Address::Sapling(*all_ua.sapling().expect("UFVK has a Sapling receiver")).encode(&net);
+    let sapling_addr = Address::Sapling(Box::new(
+        *all_ua.sapling().expect("UFVK has a Sapling receiver"),
+    ))
+    .encode(&net);
     assert!(
         read::is_mine(net, engine_dir, read::AccountScope::Any, &sapling_addr),
         "own bare Sapling address must be ismine via viewing-key attribution"
@@ -384,7 +386,7 @@ fn is_mine_attributes_unrecorded_addresses_via_viewing_key() {
     let foreign_all = fuivk
         .address(far, UnifiedAddressRequest::ALLOW_ALL)
         .unwrap();
-    let foreign_sapling = Address::Sapling(*foreign_all.sapling().unwrap()).encode(&net);
+    let foreign_sapling = Address::Sapling(Box::new(*foreign_all.sapling().unwrap())).encode(&net);
     assert!(
         !read::is_mine(net, engine_dir, read::AccountScope::Any, &foreign_sapling),
         "a foreign bare Sapling address must not be ismine"
@@ -465,6 +467,8 @@ fn is_mine_rejects_spliced_unified_address_with_foreign_receiver() {
         attacker_all.orchard().cloned(),
         mine_shielded.sapling().cloned(),
         None,
+        None,
+        None,
     )
     .expect("build spliced UA")
     .encode(&net);
@@ -475,7 +479,7 @@ fn is_mine_rejects_spliced_unified_address_with_foreign_receiver() {
             net,
             engine_dir,
             read::AccountScope::Any,
-            &Address::Sapling(*mine_shielded.sapling().unwrap()).encode(&net)
+            &Address::Sapling(Box::new(*mine_shielded.sapling().unwrap())).encode(&net)
         ),
         "precondition: the victim's bare Sapling receiver is genuinely theirs"
     );
@@ -490,6 +494,8 @@ fn is_mine_rejects_spliced_unified_address_with_foreign_receiver() {
     let splice_b = UnifiedAddress::from_receivers(
         mine_shielded.orchard().cloned(),
         attacker_all.sapling().cloned(),
+        None,
+        None,
         None,
     )
     .expect("build spliced UA")
@@ -514,6 +520,8 @@ fn is_mine_rejects_spliced_unified_address_with_foreign_receiver() {
         mine_shielded.orchard().cloned(),
         None,
         Some(attacker_taddr),
+        None,
+        None,
     )
     .expect("build spliced UA with a transparent receiver")
     .encode(&net);
@@ -524,9 +532,15 @@ fn is_mine_rejects_spliced_unified_address_with_foreign_receiver() {
             net,
             engine_dir,
             read::AccountScope::Any,
-            &UnifiedAddress::from_receivers(mine_shielded.orchard().cloned(), None, None)
-                .unwrap()
-                .encode(&net)
+            &UnifiedAddress::from_receivers(
+                mine_shielded.orchard().cloned(),
+                None,
+                None,
+                None,
+                None
+            )
+            .unwrap()
+            .encode(&net)
         ),
         "precondition: the victim's Orchard-only UA is genuinely theirs"
     );
@@ -583,7 +597,7 @@ async fn a_shard_serves_many_view_wallets_from_one_actor() {
         let mut raw = [0u8; 32];
         raw[..8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
         let usk = UnifiedSpendingKey::from_seed(&net, &raw, 0u32.try_into().unwrap()).unwrap();
-        let ufvk = usk.to_unified_full_viewing_key().encode(&net);
+        let ufvk = usk.to_unified_full_viewing_key().encode(&net).unwrap();
         let member = crate::wallet::shard::ShardMember {
             name: format!("view-{i:04}"),
             ufvk,
@@ -693,7 +707,7 @@ async fn a_shard_member_awaiting_import_reads_nothing_rather_than_its_shards_eve
         let usk = UnifiedSpendingKey::from_seed(&net, &raw, 0u32.try_into().unwrap()).unwrap();
         crate::wallet::shard::ShardMember {
             name: format!("view-{i:04}"),
-            ufvk: usk.to_unified_full_viewing_key().encode(&net),
+            ufvk: usk.to_unified_full_viewing_key().encode(&net).unwrap(),
             birthday: BlockHeight::from_u32(1),
         }
     };

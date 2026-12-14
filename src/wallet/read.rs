@@ -2446,6 +2446,8 @@ mod tests {
             ua_high.orchard().cloned(),
             ua_low.sapling().cloned(),
             None,
+            None,
+            None,
         )
         .unwrap();
         assert!(
@@ -2466,6 +2468,8 @@ mod tests {
         let mixed = UnifiedAddress::from_receivers(
             ua_low.orchard().cloned(),
             other_ua.sapling().cloned(),
+            None,
+            None,
             None,
         )
         .unwrap();

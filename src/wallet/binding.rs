@@ -71,7 +71,7 @@ pub fn account_ufvk_encoded(
     let ufvk = account
         .ufvk()
         .ok_or_else(|| anyhow!("account has no unified full viewing key"))?;
-    Ok(ufvk.encode(&network))
+    Ok(ufvk.encode(&network)?)
 }
 
 /// The UFVK (network-scoped encoding) that `seed` derives at ZIP-32 account `index`. This is
@@ -84,7 +84,7 @@ pub fn seed_ufvk_encoded(
 ) -> anyhow::Result<String> {
     let usk = UnifiedSpendingKey::from_seed(&network, seed.expose_secret(), index)
         .map_err(|_| anyhow!("deriving the unified spending key from the seed failed"))?;
-    Ok(usk.to_unified_full_viewing_key().encode(&network))
+    Ok(usk.to_unified_full_viewing_key().encode(&network)?)
 }
 
 /// The startup binding check (layer 3). `pinned` is `keys.toml`'s recorded UFVK,
@@ -226,7 +226,11 @@ mod tests {
         let encoded =
             seed_ufvk_encoded(net, &seed_from(TEST_PHRASE), account_index_zero()).unwrap();
         let parsed = UnifiedFullViewingKey::decode(&net, &encoded).unwrap();
-        assert_eq!(parsed.encode(&net), encoded, "encode(decode(x)) == x");
+        assert_eq!(
+            parsed.encode(&net).unwrap(),
+            encoded,
+            "encode(decode(x)) == x"
+        );
 
         // Import the parsed key view-only (what `init --ufvk` does) and confirm the account
         // read back from the database still encodes to the pinned value.
