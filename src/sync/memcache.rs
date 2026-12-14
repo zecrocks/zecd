@@ -98,7 +98,7 @@ impl BlockSource for MemBlockCache {
         mut with_block: F,
     ) -> Result<(), ChainError<DbErrT, Self::Error>>
     where
-        F: FnMut(CompactBlock) -> Result<(), ChainError<DbErrT, Self::Error>>,
+        F: FnMut(&CompactBlock) -> Result<(), ChainError<DbErrT, Self::Error>>,
     {
         let from = from_height.map_or(0, u32::from);
         let start = self.heights.partition_point(|h| *h < from);
@@ -110,7 +110,7 @@ impl BlockSource for MemBlockCache {
         for encoded in served {
             let block = CompactBlock::decode(&encoded[..])
                 .expect("a block this process encoded decodes again");
-            with_block(block)?;
+            with_block(&block)?;
         }
         Ok(())
     }

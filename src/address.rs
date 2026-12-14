@@ -51,14 +51,38 @@ pub fn has_shielded_receiver(addr: &Address) -> bool {
     addr.can_receive_as(PoolType::SAPLING) || addr.can_receive_as(PoolType::ORCHARD)
 }
 
+/// Whether `addr` is a Unified Address whose only payable receiver is post-quantum transparent
+/// (no shielded receiver and no legacy transparent receiver). zecd does not yet construct PQ
+/// transparent outputs, so sending or merging to such an address is refused up front with `-8`.
+pub fn is_pq_transparent_only(addr: &Address) -> bool {
+    matches!(
+        addr,
+        Address::Unified(ua)
+            if ua.has_pq_transparent() && !has_shielded_receiver(addr) && ua.transparent().is_none()
+    )
+}
+
+/// Whether `addr` is a Unified Address carrying ZIP 316 Revision 2 expiry metadata
+/// (`expiry_height` or `expiry_time`), which neither `zcash_client_backend` proposals nor zecd's
+/// transparent builder support yet.
+pub fn has_expiry_metadata(addr: &Address) -> bool {
+    matches!(
+        addr,
+        Address::Unified(ua) if ua.expiry_height().is_some() || ua.expiry_time().is_some()
+    )
+}
+
 /// The pools a (network-checked) address can receive into, in canonical order. For a unified
 /// address this enumerates its receivers - so a `u1...` reveals whether it carries transparent,
-/// Sapling, and/or Orchard receivers; a bare t-addr is `["transparent"]`, a bare Sapling
-/// address `["sapling"]`.
+/// post-quantum transparent, Sapling, and/or Orchard receivers; a bare t-addr is `["transparent"]`,
+/// a bare Sapling address `["sapling"]`.
 pub fn receiver_types_of(addr: &Address) -> Vec<&'static str> {
     let mut types = Vec::new();
     if addr.can_receive_as(PoolType::Transparent) {
         types.push("transparent");
+    }
+    if matches!(addr, Address::Unified(ua) if ua.has_pq_transparent()) {
+        types.push("pq_transparent");
     }
     if addr.can_receive_as(PoolType::SAPLING) {
         types.push("sapling");
@@ -138,7 +162,9 @@ pub fn single_receiver_for_pool<P: Parameters>(params: &P, s: &str, pool: i64) -
         3 | 4 => match &addr {
             Address::Unified(ua) => ua
                 .orchard()
-                .and_then(|orch| UnifiedAddress::from_receivers(Some(*orch), None, None))
+                .and_then(|orch| {
+                    UnifiedAddress::from_receivers(Some(*orch), None, None, None, None)
+                })
                 .map(|single| single.encode(params)),
             _ => None,
         },
@@ -204,7 +230,7 @@ pub fn issued_encoding<P: Parameters>(
     let sapling = ua.sapling().filter(|_| keep(Receiver::Sapling)).copied();
     // The transparent receiver is dropped unconditionally: a `ReceiverSet` is shielded-only, and
     // zecd hands its transparent receivers out bare rather than inside a unified address.
-    UnifiedAddress::from_receivers(orchard, sapling, None).map(|ua| ua.encode(params))
+    UnifiedAddress::from_receivers(orchard, sapling, None, None, None).map(|ua| ua.encode(params))
 }
 
 /// Take a Unified Address apart into its receivers, each re-encoded on its own, keyed by
@@ -221,18 +247,46 @@ pub fn unified_receivers<P: Parameters>(
     ua: &UnifiedAddress,
 ) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
+    let expiry_height = ua.expiry_height();
+    let expiry_time = ua.expiry_time();
+    let expires = expiry_height.is_some() || expiry_time.is_some();
     if let Some(t) = ua.transparent() {
         let kind = match t {
             TransparentAddress::PublicKeyHash(_) => "p2pkh",
             TransparentAddress::ScriptHash(_) => "p2sh",
         };
-        out.push((kind, t.encode(params)));
+        let encoded = if expires {
+            UnifiedAddress::from_receivers(None, None, Some(*t), expiry_height, expiry_time)
+                .expect("one transparent receiver")
+                .encode(params)
+        } else {
+            t.encode(params)
+        };
+        out.push((kind, encoded));
+    }
+    if let Some((scheme, commitment)) = ua.pq_transparent() {
+        let single = UnifiedAddress::from_pq_transparent_receiver(
+            scheme,
+            *commitment,
+            expiry_height,
+            expiry_time,
+        );
+        out.push(("pq_transparent", single.encode(params)));
     }
     if let Some(s) = ua.sapling() {
-        out.push(("sapling", s.encode(params)));
+        let encoded = if expires {
+            UnifiedAddress::from_receivers(None, Some(*s), None, expiry_height, expiry_time)
+                .expect("one Sapling receiver")
+                .encode(params)
+        } else {
+            s.encode(params)
+        };
+        out.push(("sapling", encoded));
     }
     if let Some(o) = ua.orchard() {
-        if let Some(single) = UnifiedAddress::from_receivers(Some(*o), None, None) {
+        if let Some(single) =
+            UnifiedAddress::from_receivers(Some(*o), None, None, expiry_height, expiry_time)
+        {
             out.push(("orchard", single.encode(params)));
         }
     }
@@ -695,6 +749,107 @@ mod tests {
             single_receiver_for_pool(&ZNetwork::Main, "notanaddress", 3),
             None
         );
+    }
+
+    #[test]
+    fn extracted_receivers_keep_payment_expiry() {
+        use zcash_keys::keys::UnifiedAddressRequest;
+        use zcash_protocol::consensus::BlockHeight;
+
+        let net = ZNetwork::Test;
+        let full = test_ufvk()
+            .address(0u32.into(), UnifiedAddressRequest::ALLOW_ALL)
+            .unwrap();
+        for (height, time) in [
+            (Some(BlockHeight::from_u32(5_000_000)), None),
+            (None, Some(1_900_000_000)),
+        ] {
+            let ua = UnifiedAddress::from_receivers(
+                full.orchard().copied(),
+                full.sapling().copied(),
+                full.transparent().copied(),
+                height,
+                time,
+            )
+            .unwrap();
+            let parts = unified_receivers(&net, &ua);
+            assert_eq!(parts.len(), 3);
+            for (kind, encoded) in parts {
+                let Some(Address::Unified(part)) = decode_on_network(&net, &encoded) else {
+                    panic!("lost expiry on {kind}");
+                };
+                assert_eq!(part.expiry_height(), height);
+                assert_eq!(part.expiry_time(), time);
+            }
+        }
+    }
+
+    #[test]
+    fn pq_transparent_ua_surfaces_receivers_and_validation() {
+        use zcash_address::unified::PqScheme;
+        let net = ZNetwork::Test;
+
+        // PQ-only UA (ZIP 316 R2).
+        let pq_only =
+            UnifiedAddress::from_pq_transparent_receiver(PqScheme::Bonsai, [0x11; 32], None, None);
+        let pq_only_str = pq_only.encode(&net);
+        let v = validate(&net, &pq_only_str);
+        assert!(v.is_valid);
+        assert!(!v.is_orchard);
+        assert_eq!(v.receiver_types, vec!["pq_transparent"]);
+        let decoded = decode_on_network(&net, &pq_only_str).unwrap();
+        assert!(is_pq_transparent_only(&decoded));
+        assert_eq!(zcashd_receiver_types_of(&decoded), vec!["pq_transparent"]);
+        let parts = unified_receivers(&net, &pq_only);
+        assert_eq!(parts, vec![("pq_transparent", pq_only_str.clone())]);
+
+        // Orchard + PQ UA (ZIP 316 R2).
+        let orchard_ua = match decode_on_network(&net, TESTNET_ORCHARD_UA).unwrap() {
+            Address::Unified(ua) => *ua,
+            other => panic!("expected unified, got {other:?}"),
+        };
+        let orchard_pq = orchard_ua
+            .clone()
+            .with_pq_transparent_receiver(PqScheme::Bonsai, [0x22; 32])
+            .expect("attach PQ receiver to Orchard UA");
+        let orchard_pq_str = orchard_pq.encode(&net);
+        let v2 = validate(&net, &orchard_pq_str);
+        assert!(v2.is_valid);
+        assert!(v2.is_orchard);
+        assert_eq!(v2.receiver_types, vec!["pq_transparent", "orchard"]);
+        let decoded2 = decode_on_network(&net, &orchard_pq_str).unwrap();
+        assert!(!is_pq_transparent_only(&decoded2));
+        let parts2: std::collections::BTreeMap<_, _> =
+            unified_receivers(&net, &orchard_pq).into_iter().collect();
+        assert!(parts2.contains_key("pq_transparent"));
+        assert!(parts2.contains_key("orchard"));
+
+        // Expiry metadata on a ZIP 316 R2 UA is preserved on extracted UA-encoded receivers so
+        // callers cannot silently strip payment expiry via z_listunifiedreceivers.
+        let exp_height = zcash_protocol::consensus::BlockHeight::from_u32(5_000_000);
+        let pq_exp = UnifiedAddress::from_pq_transparent_receiver(
+            PqScheme::Bonsai,
+            [0x33; 32],
+            Some(exp_height),
+            None,
+        );
+        let pq_exp_parts = unified_receivers(&net, &pq_exp);
+        assert_eq!(pq_exp_parts.len(), 1);
+        let pq_exp_decoded = decode_on_network(&net, &pq_exp_parts[0].1).unwrap();
+        assert!(has_expiry_metadata(&pq_exp_decoded));
+
+        let orchard_exp = UnifiedAddress::from_receivers(
+            orchard_ua.orchard().copied(),
+            None,
+            None,
+            Some(exp_height),
+            None,
+        )
+        .expect("Orchard UA with expiry");
+        let orchard_exp_parts = unified_receivers(&net, &orchard_exp);
+        assert_eq!(orchard_exp_parts.len(), 1);
+        let orchard_exp_decoded = decode_on_network(&net, &orchard_exp_parts[0].1).unwrap();
+        assert!(has_expiry_metadata(&orchard_exp_decoded));
     }
 
     #[test]

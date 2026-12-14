@@ -125,7 +125,9 @@ pub fn reconcile_accounts(
             // (every member is imported from a UFVK), so this is defensive only.
             continue;
         };
-        let encoded = ufvk.encode(&network);
+        let encoded = ufvk
+            .encode(&network)
+            .map_err(|e| anyhow!("encoding unified full viewing key: {e}"))?;
         if let Some(name) = account.name() {
             by_name.insert(name.to_string(), encoded.clone());
         }
@@ -137,7 +139,10 @@ pub fn reconcile_accounts(
     for member in members {
         // Validate the manifest's key before anything else, so a typo is reported against the
         // manifest rather than surfacing later as a mysteriously absent account.
-        let encoded = member.decode_ufvk(network)?.encode(&network);
+        let encoded = member
+            .decode_ufvk(network)?
+            .encode(&network)
+            .map_err(|e| anyhow!("encoding unified full viewing key: {e}"))?;
         match by_ufvk.get(&encoded) {
             Some(id) => {
                 adopted.insert(member.name.clone(), *id);

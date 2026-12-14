@@ -1141,9 +1141,7 @@ fn block_transparent_outputs(block: &Block, height: u32) -> Vec<crate::chain::Tr
         // block): the sync engine must store the tx itself for a matched coinbase receive, so
         // `zcash_client_sqlite` records `tx_index = 0` - the signal its coinbase-maturity and
         // `CoinbaseFilter` SQL keys on (see `TransparentUtxo::coinbase_tx`).
-        let coinbase_tx = bundle
-            .is_coinbase()
-            .then(|| std::sync::Arc::new(tx.clone()));
+        let coinbase_tx = tx.is_coinbase().then(|| std::sync::Arc::new(tx.clone()));
         for (index, txout) in bundle.vout.iter().enumerate() {
             out.push(crate::chain::TransparentUtxo {
                 txid,
@@ -1170,7 +1168,7 @@ fn block_transparent_spends(block: &Block, height: u32) -> Vec<crate::chain::Tra
         let Some(bundle) = tx.transparent_bundle() else {
             continue;
         };
-        if bundle.is_coinbase() {
+        if tx.is_coinbase() {
             continue;
         }
         let spending_txid = tx.txid();
@@ -2655,5 +2653,95 @@ mod tests {
             stream.message().await.unwrap().is_none(),
             "stream must close once the best block hash moves"
         );
+    }
+
+    /// A v7 coinbase transaction carries a `CoinbaseBundle` and an empty `vin` (`bundle.is_coinbase()`
+    /// is false, while `tx.is_coinbase()` is true). `block_transparent_outputs` must still classify
+    /// its outputs as coinbase (populating `coinbase = true` and `coinbase_tx = Some(...)`) so the
+    /// wallet stores `tx_index = 0` for 100-block maturity and `z_shieldcoinbase`, and
+    /// `block_transparent_spends` must ignore it.
+    #[test]
+    fn v7_coinbase_outputs_are_tagged_as_coinbase() {
+        use zcash_primitives::transaction::{
+            v7::{CoinbaseBundle, V7Fields, ValueDeltas},
+            Authorized, TransactionData,
+        };
+        use zcash_protocol::consensus::BranchId;
+        use zcash_protocol::value::{ZatBalance, Zatoshis};
+        use zcash_transparent::address::TransparentAddress;
+        use zcash_transparent::bundle::{Bundle as TransparentBundle, TxOut};
+
+        let height = 4_726_000u32;
+        let subsidy = Zatoshis::const_from_u64(625_000_000);
+        let cb = CoinbaseBundle::new(
+            BlockHeight::from_u32(height),
+            subsidy,
+            vec![],
+            b"nu8".to_vec(),
+            None,
+        )
+        .expect("valid v7 coinbase bundle");
+        let taddr = TransparentAddress::PublicKeyHash([0x42; 20]);
+        let transparent_bundle = TransparentBundle {
+            vin: vec![],
+            vout: vec![TxOut::new(subsidy, taddr.script().into())],
+            authorization: zcash_transparent::bundle::Authorized,
+        };
+        let mut deltas = ValueDeltas::default();
+        deltas.transparent = -ZatBalance::from(subsidy);
+        deltas.coinbase = ZatBalance::from(subsidy);
+        let mut fields = V7Fields::default();
+        fields.value_deltas = deltas;
+        fields.coinbase_bundle = Some(cb);
+
+        let coinbase_tx = TransactionData::<Authorized>::from_parts_v7(
+            BranchId::Nu8,
+            0,
+            BlockHeight::from_u32(height),
+            Some(transparent_bundle),
+            None,
+            None,
+            None,
+            fields,
+        )
+        .expect("valid v7 coinbase tx")
+        .freeze()
+        .expect("freeze v7 coinbase tx");
+        assert!(coinbase_tx.is_coinbase());
+        assert!(
+            !coinbase_tx.transparent_bundle().unwrap().is_coinbase(),
+            "precondition: v7 coinbases have empty vin so Bundle::is_coinbase is false"
+        );
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&4i32.to_le_bytes()); // version
+        raw.extend_from_slice(&[0u8; 32]); // prev hash
+        raw.extend_from_slice(&[0u8; 32]); // merkle root
+        raw.extend_from_slice(&[0u8; 32]); // final sapling root
+        raw.extend_from_slice(&height.to_le_bytes()); // time
+        raw.extend_from_slice(&0u32.to_le_bytes()); // bits
+        raw.extend_from_slice(&[0u8; 32]); // nonce
+        raw.push(0x00); // empty Equihash solution
+        raw.push(0x01); // 1 transaction
+        coinbase_tx.write(&mut raw).expect("serialize v7 coinbase");
+
+        let block = Block::read(&raw[..], &ZNetwork::Test).expect("parse v7 coinbase block");
+        assert_eq!(block.claimed_height(), BlockHeight::from_u32(height));
+
+        let outs = block_transparent_outputs(&block, height);
+        assert_eq!(outs.len(), 1);
+        assert_eq!(outs[0].txid, coinbase_tx.txid());
+        assert_eq!(outs[0].value_zat, u64::from(subsidy));
+        assert!(
+            outs[0].coinbase,
+            "v7 coinbase output must set coinbase=true"
+        );
+        assert!(
+            outs[0].coinbase_tx.is_some(),
+            "v7 coinbase output must attach full coinbase_tx"
+        );
+
+        let spends = block_transparent_spends(&block, height);
+        assert!(spends.is_empty());
     }
 }

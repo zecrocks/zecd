@@ -5,6 +5,18 @@ All notable changes to zecd are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com), and this
 project adheres to [Semantic Versioning](https://semver.org).
 
+## Unreleased
+
+- zecd uses Zakura Common 7.0.0 and wallet-libraries 0.2.0-rc.2. It selects the NU8
+  branch for ordinary v6 sends starting at mainnet block 3,685,000 and testnet block
+  4,726,000. It also reads v7 transactions and tracks v7 coinbase maturity.
+- NU8 closes Sapling deposits under ZIP 219. A mixed-pool merge may need a separate
+  step to drain existing Sapling funds. zecd does not send to PQ-only addresses.
+- **Back up your wallet directory while zecd is stopped before upgrading.**
+  The new SQLite library migrates the wallet on first open. Earlier releases may
+  refuse to reopen it.
+- This update adapts [Ryan Quinn Ford's NU8 implementation](https://github.com/zcashlabs/zecd/pull/1).
+
 ## [0.10.0] - 2026-11-24
 
 The 0.10.0 line, released as `0.10.0-rc1`. Everything below is relative to 0.9.0; the

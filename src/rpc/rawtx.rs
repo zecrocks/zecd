@@ -201,27 +201,47 @@ fn tx_json(
         obj.insert("expiryheight".into(), json!(u32::from(tx.expiry_height())));
     }
 
+    let coinbase = tx.is_coinbase();
+    let legacy_vout_len = tx.transparent_bundle().map_or(0, |b| b.vout.len());
     let (vin, vout) = match tx.transparent_bundle() {
-        Some(bundle) => {
-            let coinbase = bundle.is_coinbase();
-            (
-                bundle
-                    .vin
-                    .iter()
-                    .map(|txin| vin_json(txin, coinbase))
-                    .collect(),
-                bundle
-                    .vout
-                    .iter()
-                    .enumerate()
-                    .map(|(n, txout)| vout_json(network, txout, n))
-                    .collect(),
-            )
-        }
+        Some(bundle) => (
+            bundle
+                .vin
+                .iter()
+                .map(|txin| vin_json(txin, coinbase))
+                .collect(),
+            bundle
+                .vout
+                .iter()
+                .enumerate()
+                .map(|(n, txout)| vout_json(network, txout, n))
+                .collect(),
+        ),
         None => (Vec::new(), Vec::new()),
     };
     obj.insert("vin".into(), Value::Array(vin));
     obj.insert("vout".into(), Value::Array(vout));
+
+    if let Some(pq) = tx.pq_parts() {
+        if !pq.inputs().is_empty() {
+            obj.insert(
+                "pqvin".into(),
+                Value::Array(pq.inputs().iter().map(pq_vin_json).collect()),
+            );
+        }
+        if !pq.outputs().is_empty() {
+            obj.insert(
+                "pqvout".into(),
+                Value::Array(
+                    pq.outputs()
+                        .iter()
+                        .enumerate()
+                        .map(|(j, pqout)| pq_vout_json(pqout, legacy_vout_len, j))
+                        .collect(),
+                ),
+            );
+        }
+    }
 
     if let Some(bundle) = tx.sapling_bundle() {
         let vb = i64::from(*bundle.value_balance());
@@ -268,7 +288,108 @@ fn tx_json(
         obj.insert("ironwood".into(), orchard_json(tx.ironwood_bundle()));
     }
 
+    if let Some(deltas) = tx.value_pool_deltas() {
+        obj.insert(
+            "valuePoolDeltas".into(),
+            Value::Array(deltas.iter().map(value_pool_delta_json).collect()),
+        );
+    }
+
+    if let Some(cb) = tx.coinbase_bundle() {
+        obj.insert("coinbase".into(), coinbase_bundle_json(cb));
+    }
+
     obj
+}
+
+fn pq_vin_json(
+    pqin: &zcash_primitives::transaction::v7::PqTxIn<zcash_transparent::bundle::Authorized>,
+) -> Value {
+    json!({
+        "txid": TxId::from_bytes(*pqin.prevout().hash()).to_string(),
+        "vout": pqin.prevout().n(),
+        "scriptSig": {
+            "hex": hex::encode(&pqin.script_sig().0 .0),
+        },
+        "sequence": pqin.sequence(),
+    })
+}
+
+fn pq_vout_json(
+    pqout: &zcash_primitives::transaction::v7::PqTxOut,
+    legacy_vout_len: usize,
+    j: usize,
+) -> Value {
+    let value = u64::from(pqout.value());
+    let n = zcash_primitives::transaction::v7::pq_output_index(legacy_vout_len, j)
+        .expect("PQ output index fits in u32");
+    let parameter_set = match pqout.parameters() {
+        zcash_transparent::pq::ParameterSet::Bonsai => "bonsai",
+    };
+    json!({
+        "value": zats_to_value(value),
+        "valueZat": value,
+        "n": n,
+        "parameterSet": parameter_set,
+        "format": pqout.format(),
+        "scheme": pqout.scheme(),
+        "commitment": hex::encode(pqout.commitment()),
+    })
+}
+
+fn value_pool_delta_json(delta: &zcash_primitives::transaction::v7::ValuePoolDelta) -> Value {
+    let val = delta.value.get();
+    json!({
+        "bundleType": delta.bundle.bundle_type.id(),
+        "bundleVariant": delta.bundle.variant.id(),
+        "value": signed_zats_to_value(val),
+        "valueZat": val,
+    })
+}
+
+fn coinbase_bundle_json(cb: &zcash_primitives::transaction::v7::CoinbaseBundle) -> Value {
+    let subsidy = u64::from(cb.block_subsidy());
+    let deposits: Vec<Value> = cb
+        .lockbox_deposits()
+        .iter()
+        .map(|d| {
+            let v = u64::from(d.value);
+            json!({
+                "lockboxId": d.lockbox_id.id(),
+                "value": zats_to_value(v),
+                "valueZat": v,
+            })
+        })
+        .collect();
+    let mut obj = Map::new();
+    obj.insert("blockHeight".into(), json!(u32::from(cb.block_height())));
+    obj.insert("blockSubsidy".into(), zats_to_value(subsidy));
+    obj.insert("blockSubsidyZat".into(), json!(subsidy));
+    obj.insert("lockboxDeposits".into(), Value::Array(deposits));
+    obj.insert(
+        "coinbaseData".into(),
+        json!(hex::encode(cb.coinbase_data())),
+    );
+    if let Some(poll) = cb.miner_poll() {
+        let signals: Vec<Value> = poll
+            .signals()
+            .iter()
+            .map(|s| {
+                json!({
+                    "signalCode": s.signal_code,
+                    "levelOfSupport": s.level_of_support,
+                })
+            })
+            .collect();
+        obj.insert(
+            "minerPoll".into(),
+            json!({
+                "pollDigest": hex::encode(poll.poll_digest()),
+                "signals": signals,
+            }),
+        );
+    }
+    Value::Object(obj)
 }
 
 fn vin_json(
@@ -560,6 +681,214 @@ mod tests {
             ironwood, &obj["orchard"],
             "the ironwood section has the orchard shape"
         );
+    }
+
+    #[test]
+    fn v7_tx_json_coinbase_renders_coinbase_bundle_and_deltas() {
+        use zcash_primitives::transaction::{
+            v7::{
+                CoinbaseBundle, LockboxDeposit, LockboxId, MinerPoll, MinerSignal, V7Fields,
+                ValueDeltas,
+            },
+            Authorized, TransactionData,
+        };
+        use zcash_protocol::consensus::BlockHeight;
+        use zcash_protocol::value::{ZatBalance, Zatoshis};
+        use zcash_transparent::address::TransparentAddress;
+        use zcash_transparent::bundle::{Bundle as TransparentBundle, TxOut};
+
+        let height = BlockHeight::from_u32(4_726_000);
+        let subsidy = Zatoshis::const_from_u64(625_000_000);
+        let deposit = Zatoshis::const_from_u64(75_000_000);
+        let output_val = Zatoshis::const_from_u64(550_000_000);
+        let poll = MinerPoll::new(
+            vec![
+                MinerSignal {
+                    signal_code: 1,
+                    level_of_support: 2,
+                },
+                MinerSignal {
+                    signal_code: 3,
+                    level_of_support: 0,
+                },
+            ],
+            [0xab; 16],
+        )
+        .unwrap();
+        let cb = CoinbaseBundle::new(
+            height,
+            subsidy,
+            vec![LockboxDeposit {
+                lockbox_id: LockboxId::DEFERRED_POOL,
+                value: deposit,
+            }],
+            b"nu8-pool".to_vec(),
+            Some(poll),
+        )
+        .unwrap();
+        let taddr = TransparentAddress::PublicKeyHash([0x11; 20]);
+        let transparent = TransparentBundle {
+            vin: vec![],
+            vout: vec![TxOut::new(output_val, taddr.script().into())],
+            authorization: zcash_transparent::bundle::Authorized,
+        };
+        let mut deltas = ValueDeltas::default();
+        deltas.transparent = -ZatBalance::from(output_val);
+        deltas.coinbase = ZatBalance::from(output_val);
+        let mut fields = V7Fields::default();
+        fields.value_deltas = deltas;
+        fields.coinbase_bundle = Some(cb);
+
+        let tx = TransactionData::<Authorized>::from_parts_v7(
+            BranchId::Nu8,
+            0,
+            height,
+            Some(transparent),
+            None,
+            None,
+            None,
+            fields,
+        )
+        .unwrap()
+        .freeze()
+        .unwrap();
+        let mut data = Vec::new();
+        tx.write(&mut data).unwrap();
+        let parsed = Transaction::read(&data[..], BranchId::Nu8).unwrap();
+        let obj = tx_json(&ZNetwork::Test, &parsed, data.len());
+
+        assert_eq!(obj["version"], json!(7));
+        assert_eq!(obj["versiongroupid"], json!("8787a320"));
+        assert_eq!(obj["overwintered"], json!(true));
+        assert_eq!(obj["vin"], json!([]));
+        assert_eq!(obj["vout"].as_array().unwrap().len(), 1);
+        assert!(obj.get("pqvin").is_none());
+        assert!(obj.get("pqvout").is_none());
+
+        let coinbase = obj
+            .get("coinbase")
+            .expect("v7 coinbase renders coinbase section");
+        assert_eq!(coinbase["blockHeight"], json!(4_726_000));
+        assert_eq!(coinbase["blockSubsidy"].to_string(), "6.25000000");
+        assert_eq!(coinbase["blockSubsidyZat"], json!(625_000_000u64));
+        assert_eq!(coinbase["coinbaseData"], json!(hex::encode(b"nu8-pool")));
+        let lockboxes = coinbase["lockboxDeposits"].as_array().unwrap();
+        assert_eq!(lockboxes.len(), 1);
+        assert_eq!(lockboxes[0]["lockboxId"], json!(0));
+        assert_eq!(lockboxes[0]["valueZat"], json!(75_000_000u64));
+        assert_eq!(
+            coinbase["minerPoll"]["pollDigest"],
+            json!("abababababababababababababababab")
+        );
+        assert_eq!(
+            coinbase["minerPoll"]["signals"].as_array().unwrap().len(),
+            2
+        );
+
+        let vpd = obj["valuePoolDeltas"].as_array().unwrap();
+        assert_eq!(vpd.len(), 2);
+        assert_eq!(vpd[0]["bundleType"], json!(0));
+        assert_eq!(vpd[0]["valueZat"], json!(-550_000_000i64));
+        assert_eq!(vpd[1]["bundleType"], json!(1));
+        assert_eq!(vpd[1]["valueZat"], json!(550_000_000i64));
+    }
+
+    #[test]
+    fn v7_tx_json_pq_renders_pqvin_pqvout_and_indices() {
+        use zcash_primitives::transaction::{
+            v7::{PqParts, PqTxIn, PqTxOut, V7Fields, ValueDeltas},
+            Authorized, TransactionData,
+        };
+        use zcash_protocol::consensus::BlockHeight;
+        use zcash_protocol::value::{ZatBalance, Zatoshis};
+        use zcash_transparent::address::{Script, TransparentAddress};
+        use zcash_transparent::bundle::{Bundle as TransparentBundle, OutPoint, TxOut};
+        use zcash_transparent::pq::ParameterSet;
+
+        let taddr = TransparentAddress::PublicKeyHash([0x22; 20]);
+        let transparent = TransparentBundle {
+            vin: vec![],
+            vout: vec![TxOut::new(
+                Zatoshis::const_from_u64(40_000),
+                taddr.script().into(),
+            )],
+            authorization: zcash_transparent::bundle::Authorized,
+        };
+        let pq = PqParts::from_parts(
+            vec![PqTxIn::from_parts(
+                OutPoint::new([0x02; 32], 3),
+                Script(zcash_script::script::Code(vec![
+                    0x05, 0x01, 0x02, 0x03, 0x04, 0x05,
+                ])),
+                7,
+            )],
+            vec![
+                PqTxOut::new(
+                    Zatoshis::const_from_u64(20_000),
+                    ParameterSet::Bonsai,
+                    [0xaa; 32],
+                ),
+                PqTxOut::new(
+                    Zatoshis::const_from_u64(10_000),
+                    ParameterSet::Bonsai,
+                    [0xbb; 32],
+                ),
+            ],
+        );
+        let mut deltas = ValueDeltas::default();
+        deltas.transparent = ZatBalance::const_from_i64(10_000);
+        deltas.fee = ZatBalance::const_from_i64(-10_000);
+        let mut fields = V7Fields::default();
+        fields.value_deltas = deltas;
+
+        let tx = TransactionData::<Authorized>::from_parts_v7_with_pq(
+            BranchId::Nu8,
+            0,
+            BlockHeight::from_u32(4_726_100),
+            Some(transparent),
+            None,
+            None,
+            None,
+            fields,
+            Some(pq),
+        )
+        .unwrap()
+        .freeze()
+        .unwrap();
+        let mut data = Vec::new();
+        tx.write(&mut data).unwrap();
+        let parsed = Transaction::read(&data[..], BranchId::Nu8).unwrap();
+        let obj = tx_json(&ZNetwork::Test, &parsed, data.len());
+
+        assert_eq!(obj["version"], json!(7));
+        assert!(obj.get("coinbase").is_none());
+        let pqvin = obj["pqvin"].as_array().unwrap();
+        assert_eq!(pqvin.len(), 1);
+        assert_eq!(pqvin[0]["txid"], json!("02".repeat(32)));
+        assert_eq!(pqvin[0]["vout"], json!(3));
+        assert_eq!(pqvin[0]["scriptSig"]["hex"], json!("050102030405"));
+        assert_eq!(pqvin[0]["sequence"], json!(7));
+
+        // 1 legacy vout (n = 0) -> PQ outputs take n = 1, 2.
+        let pqvout = obj["pqvout"].as_array().unwrap();
+        assert_eq!(pqvout.len(), 2);
+        assert_eq!(pqvout[0]["n"], json!(1));
+        assert_eq!(pqvout[0]["value"].to_string(), "0.00020000");
+        assert_eq!(pqvout[0]["valueZat"], json!(20_000u64));
+        assert_eq!(pqvout[0]["parameterSet"], json!("bonsai"));
+        assert_eq!(pqvout[0]["format"], json!(0));
+        assert_eq!(pqvout[0]["scheme"], json!(1));
+        assert_eq!(pqvout[0]["commitment"], json!("aa".repeat(32)));
+        assert_eq!(pqvout[1]["n"], json!(2));
+        assert_eq!(pqvout[1]["valueZat"], json!(10_000u64));
+        assert_eq!(pqvout[1]["commitment"], json!("bb".repeat(32)));
+
+        let vpd = obj["valuePoolDeltas"].as_array().unwrap();
+        assert_eq!(vpd.len(), 2);
+        assert_eq!(vpd[0]["bundleType"], json!(0));
+        assert_eq!(vpd[0]["valueZat"], json!(10_000i64));
+        assert_eq!(vpd[1]["bundleType"], json!(5));
+        assert_eq!(vpd[1]["valueZat"], json!(-10_000i64));
     }
 
     #[test]

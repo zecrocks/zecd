@@ -46,6 +46,10 @@ async fn regtest_stale_node_is_refused_past_the_upgrade_it_missed() {
         eprintln!("SKIP regtest_stale_node: ZECD_REGTEST_NU7_HEIGHT is unset, so there is no NU7 for the node to miss.");
         return;
     };
+    // Isolate this test to a single missed upgrade (NU7): `start_without_nu7` omits both NU7 and
+    // NU8, so if a caller also set `ZECD_REGTEST_NU8_HEIGHT` locally zecd would report two
+    // `upstream_not_upgraded` findings instead of the single NU7 finding asserted below.
+    std::env::remove_var("ZECD_REGTEST_NU8_HEIGHT");
     let lwd_mode = zecd_backend_is_lwd();
 
     let zebrad = Zebrad::start_without_nu7(&node_bin)

@@ -1096,6 +1096,33 @@ pub async fn sync_one_batch<C: ChainSource>(
                     }
                 }
             }
+            // A coinbase receive must carry `tx_index = 0` (`put_tx_data` derives it from
+            // `Transaction::is_coinbase`, covering both legacy coinbase inputs and v7 coinbase
+            // bundles) so librustzcash's 100-block coinbase-maturity clause and `CoinbaseFilter`
+            // partition apply to the UTXO. When the full coinbase tx is already in hand (Zebra /
+            // Zakura backend), store it *before* recording the UTXO: if the coinbase marker write
+            // fails, skip recording the UTXO rather than leaving an immature coinbase classified as
+            // an ordinary spendable output. Once per coinbase tx, not per output.
+            if let Some(tx) = &matched.coinbase_tx {
+                if !coinbase_stored.contains(&tx.txid()) {
+                    let stored = tokio::task::block_in_place(|| {
+                        decrypt_and_store_transaction(params, db_data, tx, output.mined_height())
+                    });
+                    match stored {
+                        Ok(_) => {
+                            coinbase_stored.insert(tx.txid());
+                        }
+                        Err(e) => {
+                            warn!(
+                                "storing coinbase tx {} for a matched receive failed; skipping \
+                                 UTXO to avoid misclassifying coinbase reward: {e}",
+                                tx.txid()
+                            );
+                            continue;
+                        }
+                    }
+                }
+            }
             // Recording a receive is CPU-bound out of proportion to its size: librustzcash's
             // gap maintenance re-derives the wallet's entire external gap window on every
             // recorded transparent output (and again for each already-recorded output of the
@@ -1127,23 +1154,7 @@ pub async fn sync_one_batch<C: ChainSource>(
                      use transparent_initial_scan for restore depth)"
                 );
             }
-            // A coinbase receive also stores its full transaction, so the wallet DB learns
-            // `tx_index = 0` (`put_tx_data` derives it from `Bundle::is_coinbase`). This is what
-            // makes librustzcash's 100-block coinbase-maturity clause and `CoinbaseFilter`
-            // partition apply to the UTXO - recorded bare, it would count as non-coinbase and be
-            // offered for spending while immature. Once per coinbase tx, not per output.
-            if let Some(tx) = &matched.coinbase_tx {
-                if coinbase_stored.insert(tx.txid()) {
-                    if let Err(e) =
-                        decrypt_and_store_transaction(params, db_data, tx, output.mined_height())
-                    {
-                        warn!(
-                            "storing coinbase tx {} for a matched receive failed: {e}",
-                            tx.txid()
-                        );
-                    }
-                }
-            } else if matched.coinbase {
+            if matched.coinbase_tx.is_none() && matched.coinbase {
                 // The lightwalletd backend knows the output is coinbase but has only the compact
                 // transaction, so fetch the full one - once per coinbase tx, and only for one
                 // that pays the wallet, which makes this as rare as the wallet mining.

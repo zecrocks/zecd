@@ -179,6 +179,10 @@ const NU6_2_ACTIVATION_HEIGHT: u32 = 4;
 /// accepts the `"NU6.3"` activation-height key.
 pub const NU6_3_ACTIVATION_HEIGHT: u32 = 8;
 
+/// Default NU8 activation height for dedicated NU8 regtest flows (above NU7's 12).
+/// Matches `REGTEST_NU8_HEIGHT` in `.github/workflows/regtest.yml`.
+pub const NU8_ACTIVATION_HEIGHT: u32 = 16;
+
 /// NU7 activation height for the regtest chain, from `ZECD_REGTEST_NU7_HEIGHT` - the same variable
 /// `zecd`'s `network::regtest()` reads, so the node, the wallet under test and the [`Funder`]
 /// (which inherits the environment) agree by construction. CI sets it to 12 for the whole tier
@@ -196,6 +200,25 @@ pub fn regtest_nu7_height() -> Option<u32> {
     Some(
         s.trim().parse().unwrap_or_else(|_| {
             panic!("ZECD_REGTEST_NU7_HEIGHT must be a block height, got {s:?}")
+        }),
+    )
+}
+
+/// NU8 activation height for the regtest chain, from `ZECD_REGTEST_NU8_HEIGHT` - the same variable
+/// `zecd`'s `network::regtest()` reads, so the node and every `zecd` instance agree by
+/// construction. Unset leaves NU8 off the chain (the main CI tier stays at NU7 until a post-NU8
+/// `zecd` release can replace the pinned funder image and NU8 is scheduled on mainnet; dedicated
+/// NU8 coverage lives in `regtest_nu8`). When set, the height must sit strictly above NU7's
+/// activation height. Needs a node that accepts the `NU8` activation-height key
+/// (zebrad >= 8.0.0-rc.0, zakura >= 1.9.0).
+///
+/// A set but unparseable value panics rather than silently dropping NU8, matching
+/// [`regtest_nu7_height`] and `network::regtest()`.
+pub fn regtest_nu8_height() -> Option<u32> {
+    let s = std::env::var("ZECD_REGTEST_NU8_HEIGHT").ok()?;
+    Some(
+        s.trim().parse().unwrap_or_else(|_| {
+            panic!("ZECD_REGTEST_NU8_HEIGHT must be a block height, got {s:?}")
         }),
     )
 }
@@ -231,6 +254,9 @@ pub struct Zebrad {
     /// NU7). Normally [`regtest_nu7_height`]; [`Zebrad::start_without_nu7`] leaves it out to
     /// stand up a node that never adopted the upgrade. Preserved across restarts.
     nu7_height: Option<u32>,
+    /// NU8 activation height written into the node's config (`None`: the node does not schedule
+    /// NU8). Normally [`regtest_nu8_height`]. Preserved across restarts.
+    nu8_height: Option<u32>,
     _dir: tempfile::TempDir,
 }
 
@@ -301,16 +327,36 @@ impl Zebrad {
         Self::start_inner(bin, miner_address, NU6_3_ACTIVATION_HEIGHT).await
     }
 
-    /// Launch `zebrad` with NU7 left out of its activation table, whatever
-    /// `ZECD_REGTEST_NU7_HEIGHT` says: a node that was never upgraded for NU7. Past the height
-    /// the zecd under test activates NU7 at, this node keeps mining on the NU6.3 rules - the
-    /// fork an un-upgraded node follows on a public network.
+    /// Launch `zebrad` with NU7 (and NU8) left out of its activation table, whatever
+    /// `ZECD_REGTEST_NU7_HEIGHT`/`ZECD_REGTEST_NU8_HEIGHT` say: a node that was never upgraded
+    /// for NU7. Past the height the zecd under test activates NU7 at, this node keeps mining on the
+    /// NU6.3 rules - the fork an un-upgraded node follows on a public network.
     pub async fn start_without_nu7(bin: &Path) -> Result<Zebrad> {
-        Self::start_scheduled(bin, SEED_MINER_ADDRESS, NU6_3_ACTIVATION_HEIGHT, None).await
+        Self::start_scheduled(bin, SEED_MINER_ADDRESS, NU6_3_ACTIVATION_HEIGHT, None, None).await
+    }
+
+    /// Launch `zebrad` mining to `miner_address` with explicit NU6.3/NU7/NU8 activation heights
+    /// (ignoring `ZECD_REGTEST_NU7_HEIGHT` / `ZECD_REGTEST_NU8_HEIGHT`). Callers must ensure the
+    /// matching env vars are set before spawning any `zecd` instances against this node.
+    pub async fn start_with_schedule(
+        bin: &Path,
+        miner_address: &str,
+        nu6_3_height: u32,
+        nu7_height: Option<u32>,
+        nu8_height: Option<u32>,
+    ) -> Result<Zebrad> {
+        Self::start_scheduled(bin, miner_address, nu6_3_height, nu7_height, nu8_height).await
     }
 
     async fn start_inner(bin: &Path, miner_address: &str, nu6_3_height: u32) -> Result<Zebrad> {
-        Self::start_scheduled(bin, miner_address, nu6_3_height, regtest_nu7_height()).await
+        Self::start_scheduled(
+            bin,
+            miner_address,
+            nu6_3_height,
+            regtest_nu7_height(),
+            regtest_nu8_height(),
+        )
+        .await
     }
 
     async fn start_scheduled(
@@ -318,6 +364,7 @@ impl Zebrad {
         miner_address: &str,
         nu6_3_height: u32,
         nu7_height: Option<u32>,
+        nu8_height: Option<u32>,
     ) -> Result<Zebrad> {
         let dir = tempfile::tempdir().context("create zebrad dir")?;
         let rpc_port = pick_port()?;
@@ -333,6 +380,7 @@ impl Zebrad {
                 &cache_dir.to_string_lossy(),
                 nu6_3_height,
                 nu7_height,
+                nu8_height,
                 RegtestNode::from_env(),
             ),
         )
@@ -346,6 +394,7 @@ impl Zebrad {
             config_path,
             nu6_3_height,
             nu7_height,
+            nu8_height,
             _dir: dir,
         };
         zebrad.wait_until_rpc_up().await?;
@@ -368,6 +417,7 @@ impl Zebrad {
                 &cache_dir.to_string_lossy(),
                 self.nu6_3_height,
                 self.nu7_height,
+                self.nu8_height,
                 RegtestNode::from_env(),
             ),
         )
@@ -468,6 +518,8 @@ impl Zebrad {
         let rpc_port = pick_port()?;
         let config_path = dir.path().join("zebrad.toml");
         let nu6_3_height = NU6_3_ACTIVATION_HEIGHT;
+        let nu7_height = regtest_nu7_height();
+        let nu8_height = regtest_nu8_height();
         std::fs::write(
             &config_path,
             zebrad_toml(
@@ -476,7 +528,8 @@ impl Zebrad {
                 miner_address,
                 &cache_dir.to_string_lossy(),
                 nu6_3_height,
-                regtest_nu7_height(),
+                nu7_height,
+                nu8_height,
                 RegtestNode::from_env(),
             ),
         )
@@ -489,7 +542,8 @@ impl Zebrad {
             bin: bin.to_path_buf(),
             config_path,
             nu6_3_height,
-            nu7_height: regtest_nu7_height(),
+            nu7_height,
+            nu8_height,
             _dir: dir,
         };
         zebrad.wait_until_rpc_up().await?;
@@ -585,6 +639,7 @@ impl Drop for Zebrad {
 /// zebrad Regtest config for zebra 6.x. Note: no `[mining] debug_like_zcashd` (removed after
 /// 2.x), `disable_pow = true` so submitted blocks need no PoW, and `enable_cookie_auth = false`
 /// so lightwalletd can use the rpcuser/rpcpassword from its `zcash.conf`.
+#[allow(clippy::too_many_arguments)]
 fn zebrad_toml(
     net_port: u16,
     rpc_port: u16,
@@ -592,6 +647,7 @@ fn zebrad_toml(
     cache_dir: &str,
     nu6_3_height: u32,
     nu7_height: Option<u32>,
+    nu8_height: Option<u32>,
     node: RegtestNode,
 ) -> String {
     let nu6_2 = NU6_2_ACTIVATION_HEIGHT;
@@ -604,6 +660,11 @@ fn zebrad_toml(
     // >= 1.5.0; an older node rejects the unknown key at startup.
     let nu7_line = nu7_height
         .map(|h| format!("NU7 = {h}\n"))
+        .unwrap_or_default();
+    // NU8, only when asked for (see `regtest_nu8_height`). Needs zebrad >= 8.0.0-rc.0 / zakura
+    // >= 1.9.0; an older node rejects the unknown key at startup.
+    let nu8_line = nu8_height
+        .map(|h| format!("NU8 = {h}\n"))
         .unwrap_or_default();
     let mempool_section = mempool_policy_section(node);
     // zakurad runs a second, QUIC P2P stack on every network but mainnet, bound to a fixed
@@ -633,7 +694,7 @@ NU5 = 1
 NU6 = 1
 "NU6.1" = {nu6_2}
 "NU6.2" = {nu6_2}
-{nu6_3_line}{nu7_line}
+{nu6_3_line}{nu7_line}{nu8_line}
 # A deferred (lockbox) funding stream so the pool has something to disburse at NU6.1.
 [[network.testnet_parameters.funding_streams]]
 [network.testnet_parameters.funding_streams.height_range]
@@ -1145,7 +1206,13 @@ impl Funder {
     /// bring its daemon up. The chain must already hold a block at `FUNDER_BIRTHDAY - 1` (init
     /// anchors the account on that tree state).
     pub async fn init(zebra_rpc_port: u16) -> Result<Funder> {
-        let bin = funder_bin();
+        Self::init_with_bin(&funder_bin(), zebra_rpc_port).await
+    }
+
+    /// Initialise the funding wallet using an explicit `zecd` binary rather than [`funder_bin`].
+    /// Used by upgrade tests (e.g. `regtest_nu8`) whose consensus rules postdate the pinned
+    /// `ZECD_FUNDER_IMAGE` release and therefore need the built `zecd` binary to fund the chain.
+    pub async fn init_with_bin(bin: &Path, zebra_rpc_port: u16) -> Result<Funder> {
         if !bin.exists() {
             bail!(
                 "funder zecd binary not found at {} - build it first \
@@ -1169,14 +1236,14 @@ impl Funder {
         // `config check` exists for. Ask the funder's own binary whether it accepts the file,
         // which turns a violation into a named unknown key instead of the opaque daemon startup
         // timeout every funded test would otherwise report.
-        assert_funder_config_check_passes(&bin, dir.path())?;
-        funder_init_with_retry(&bin, dir.path(), &cfg).await?;
+        assert_funder_config_check_passes(bin, dir.path())?;
+        funder_init_with_retry(bin, dir.path(), &cfg).await?;
 
         // Discard the daemon's logs unless ZECD_STDERR asks for them, exactly like `Zecd::start`
         // (both then interleave into the test output under `--nocapture`, each line tagged with
         // its instance so concurrent daemons stay distinguishable).
         let (out, err) = zecd_daemon_stdio();
-        let mut child = Command::new(&bin)
+        let mut child = Command::new(bin)
             .args([
                 "--datadir",
                 dir.path().to_str().unwrap(),
@@ -1601,19 +1668,41 @@ pub async fn start_funded_chain_live_at(
     node_bin: &Path,
     nu6_3_height: u32,
 ) -> Result<(Zebrad, Funder)> {
+    start_funded_chain_live_with_schedule(
+        node_bin,
+        &funder_bin(),
+        nu6_3_height,
+        regtest_nu7_height(),
+        regtest_nu8_height(),
+    )
+    .await
+}
+
+/// [`start_funded_chain_live`] with explicit node upgrade heights and an explicit funder binary.
+/// Used by upgrade-boundary tests (such as `regtest_nu8`) that need the built `zecd` binary as
+/// funder and a custom activation height (e.g. NU8 activating after the funded bring-up so a
+/// pre-NU8 Sapling note can be received and then drained post-NU8).
+pub async fn start_funded_chain_live_with_schedule(
+    node_bin: &Path,
+    funder_bin: &Path,
+    nu6_3_height: u32,
+    nu7_height: Option<u32>,
+    nu8_height: Option<u32>,
+) -> Result<(Zebrad, Funder)> {
     // Mine to index 0: exposed at account creation, so the funder's wallet will credit these
     // coinbases without ever issuing the address. (Its first *issued* address is index 1.)
     let miner_taddr = derive_funder_transparent_address(0)
         .context("derive the funder's miner address offline")?;
-    let zebrad = Zebrad::start_inner(node_bin, &miner_taddr, nu6_3_height)
-        .await
-        .context("start the regtest node mining to the funder")?;
+    let zebrad =
+        Zebrad::start_scheduled(node_bin, &miner_taddr, nu6_3_height, nu7_height, nu8_height)
+            .await
+            .context("start the regtest node mining to the funder")?;
     zebrad
         .generate_blocks(FUNDER_COINBASES + MATURITY_TAIL)
         .await
         .context("mine and mature the funder's coinbases")?;
 
-    let funder = Funder::init(zebrad.rpc_port)
+    let funder = Funder::init_with_bin(funder_bin, zebrad.rpc_port)
         .await
         .context("initialise the funding wallet")?;
     // Cross-version derivation check: the daemon (possibly a pinned older release) and the built
@@ -3492,7 +3581,8 @@ mod tests {
         assert!(zakura.ends_with("\n\n"), "{zakura}");
 
         // And it lands in the rendered config as its own top-level table, ahead of `[mining]`.
-        let render = |node| zebrad_toml(1, 2, SEED_MINER_ADDRESS, "/tmp/state", 8, None, node);
+        let render =
+            |node| zebrad_toml(1, 2, SEED_MINER_ADDRESS, "/tmp/state", 8, None, None, node);
         let zakura_toml = render(RegtestNode::Zakura);
         let mempool_at = zakura_toml
             .find("\n[mempool]\n")
@@ -3513,9 +3603,11 @@ mod tests {
             "/tmp/state",
             8,
             None,
+            None,
             RegtestNode::Zebra,
         );
         assert!(!without.contains("NU7"), "{without}");
+        assert!(!without.contains("NU8"), "{without}");
         let with = zebrad_toml(
             1,
             2,
@@ -3523,9 +3615,31 @@ mod tests {
             "/tmp/state",
             8,
             Some(12),
+            None,
             RegtestNode::Zebra,
         );
         assert!(with.contains("\"NU6.3\" = 8\nNU7 = 12\n"), "{with}");
+        assert!(!with.contains("NU8"), "{with}");
+    }
+
+    /// NU8 is written into the activation table only when a height is given, directly after NU7
+    /// so the table stays in upgrade order.
+    #[test]
+    fn the_nu8_activation_line_is_written_only_when_asked_for() {
+        let with = zebrad_toml(
+            1,
+            2,
+            SEED_MINER_ADDRESS,
+            "/tmp/state",
+            8,
+            Some(12),
+            Some(16),
+            RegtestNode::Zebra,
+        );
+        assert!(
+            with.contains("\"NU6.3\" = 8\nNU7 = 12\nNU8 = 16\n"),
+            "{with}"
+        );
     }
 
     #[test]

@@ -331,7 +331,9 @@ pub fn derive(config: &AppConfig, opts: DeriveOptions<'_>) -> anyhow::Result<Der
         wallet: wallet.to_string(),
         source,
         pin_matches,
-        ufvk: ufvk.encode(&network),
+        ufvk: ufvk
+            .encode(&network)
+            .map_err(|e| anyhow!("encoding unified full viewing key: {e}"))?,
         address_type: receivers.describe(),
         addresses,
         notes,
@@ -436,7 +438,10 @@ fn verify_against_pin(
         });
         return Ok(None);
     };
-    if pinned != ufvk.encode(&network) {
+    let encoded = ufvk
+        .encode(&network)
+        .map_err(|e| anyhow!("encoding unified full viewing key: {e}"))?;
+    if pinned != encoded {
         bail!(
             "the supplied key does not match the viewing key pinned for wallet '{wallet}' in \
              {}: these are different wallets, and the addresses below would NOT be watched by \
