@@ -500,6 +500,9 @@ pub enum MergeWork {
         to: TransparentAddress,
         amount: zcash_protocol::value::Zatoshis,
         fee: zcash_protocol::value::Zatoshis,
+        /// The target height the plan priced `fee` at. Execution refuses the plan if the
+        /// consensus branch changed since then.
+        target_height: zcash_client_backend::data_api::wallet::TargetHeight,
     },
 }
 

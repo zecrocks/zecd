@@ -45,7 +45,8 @@ FORBIDDEN = {
     "zcash_note_encryption",
     # The 5.4 family's wallet layer forks the script crate (`zakura-zcash-script`).
     "zcash_script",
-    # zakura-core/wallet-libraries (the wallet layer).
+    # zakura-core/wallet-libraries (the wallet layer) uses `zcashlabs-shardtree`.
+    "shardtree",
     "zcash_client_backend", "zcash_client_sqlite", "pczt",
 }
 

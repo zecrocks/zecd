@@ -1010,9 +1010,10 @@ pub(crate) fn z_validateaddress(
 /// `display_address`), so a consumer holding a multi-receiver address it handed out needs
 /// exactly these strings to match a history entry back to it - and had no way to get them from
 /// zecd, short of implementing ZIP 316 parsing itself. Pure and key-free: any valid unified
-/// address on this network is taken apart, owned or not, so an integrator can also use it on
-/// addresses it is about to pay. An undecodable or wrong-network address is `-5`; a valid
-/// address of another kind is `-8`, since a bare address is already its one receiver.
+/// address on this network is taken apart, owned or not. When the address has an expiry,
+/// each receiver uses a single-receiver UA to preserve that expiry. An undecodable or
+/// wrong-network address is `-5`; a valid address of another kind is `-8`, since a bare address is
+/// already its one receiver.
 pub(crate) fn z_listunifiedreceivers(
     state: &AppState,
     wallet: Option<&str>,
@@ -2362,6 +2363,24 @@ fn build_payment(
             "Invalid parameter, TEX addresses are not supported as a recipient: {addr}"
         )));
     }
+    if decoded
+        .as_ref()
+        .is_some_and(crate::address::has_expiry_metadata)
+    {
+        return Err(RpcError::invalid_parameter(format!(
+            "Invalid parameter, unified addresses with expiry metadata are not yet supported: \
+             {addr}"
+        )));
+    }
+    if decoded
+        .as_ref()
+        .is_some_and(crate::address::is_pq_transparent_only)
+    {
+        return Err(RpcError::invalid_parameter(format!(
+            "Cannot pay a post-quantum-transparent-only unified address: PQ transparent outputs \
+             are not yet supported by zecd ({addr})."
+        )));
+    }
     // A recipient with no shielded receiver (a transparent-only address) forces a transparent
     // output, revealing both the amount and the recipient on-chain - so every policy short of
     // `AllowRevealedRecipients` rejects it up front. Notably `AllowRevealedAmounts` opts into
@@ -3208,6 +3227,24 @@ pub(crate) async fn z_mergetoaddress(
     if matches!(decoded_to, Some(zcash_keys::address::Address::Tex(_))) {
         return Err(RpcError::invalid_parameter(
             "Invalid parameter, TEX addresses are not supported as a merge destination",
+        ));
+    }
+    if decoded_to
+        .as_ref()
+        .is_some_and(crate::address::has_expiry_metadata)
+    {
+        return Err(RpcError::invalid_parameter(
+            "Invalid parameter, unified addresses with expiry metadata are not yet supported as a \
+             merge destination",
+        ));
+    }
+    if decoded_to
+        .as_ref()
+        .is_some_and(crate::address::is_pq_transparent_only)
+    {
+        return Err(RpcError::invalid_parameter(
+            "Cannot pay a post-quantum-transparent-only unified address: PQ transparent outputs \
+             are not yet supported by zecd.",
         ));
     }
     let to_transparent = decoded_to

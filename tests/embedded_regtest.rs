@@ -52,8 +52,9 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// `hard-coded address must deserialize: Parse("unexpected payload length")` before the RPC
 /// port ever opens - which presents as a bare connection-refused timeout.
 fn zebrad_toml(net_port: u16, rpc_port: u16, cache_dir: &str, miner_address: &str) -> String {
-    let (nu6_3, nu7) = upgrade_heights();
+    let (nu6_3, nu7, nu8) = upgrade_heights();
     let nu7_line = nu7.map(|h| format!("NU7 = {h}\n")).unwrap_or_default();
+    let nu8_line = nu8.map(|h| format!("NU8 = {h}\n")).unwrap_or_default();
     format!(
         r#"[network]
 network = "Regtest"
@@ -68,7 +69,7 @@ NU6 = 1
 "NU6.1" = 4
 "NU6.2" = 4
 "NU6.3" = {nu6_3}
-{nu7_line}
+{nu7_line}{nu8_line}
 [[network.testnet_parameters.funding_streams]]
 [network.testnet_parameters.funding_streams.height_range]
 start = 1
@@ -100,7 +101,7 @@ enable_cookie_auth = false
 /// `network::regtest()` reads, so the two sides cannot disagree (a mismatch diverges the
 /// consensus branch id and the node rejects every transaction). NU6.3 is required: without it
 /// no shielded send can be built at all.
-fn upgrade_heights() -> (u32, Option<u32>) {
+fn upgrade_heights() -> (u32, Option<u32>, Option<u32>) {
     let read = |var: &str| {
         std::env::var(var).ok().map(|v| {
             v.trim()
@@ -112,7 +113,11 @@ fn upgrade_heights() -> (u32, Option<u32>) {
         "set ZECD_REGTEST_NU63_HEIGHT (CI uses 8): the wallet stack cannot build a shielded \
          send before NU6.3",
     );
-    (nu6_3, read("ZECD_REGTEST_NU7_HEIGHT"))
+    (
+        nu6_3,
+        read("ZECD_REGTEST_NU7_HEIGHT"),
+        read("ZECD_REGTEST_NU8_HEIGHT"),
+    )
 }
 
 /// Kills the zebrad child on drop so a failed assertion never leaks a node.

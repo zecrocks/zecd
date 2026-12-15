@@ -1880,15 +1880,20 @@ pub fn is_mine(network: ZNetwork, engine_dir: &Path, scope: AccountScope, addr: 
             // our own receivers from different indices. A UA with a single shielded receiver has
             // nothing to splice, so the plain viewing-key membership test stands (this is what
             // still recognizes a wallet-generated-but-unrecorded address after a restore).
-            Address::Unified(ua) if ua.transparent().is_some() => {
-                // A transparent receiver is itself a splice zecd can never have issued: zecd
-                // receives only into shielded pools, so it never puts a transparent receiver in a
-                // UA it hands out. An attacker can therefore staple *their* transparent receiver
-                // onto the victim's Orchard/Sapling receiver - the shielded receiver is genuinely
-                // the wallet's, but a transparent-only (or transparent-preferring) sender pays the
-                // attacker. Since the count-shielded-receivers test below sees only one shielded
-                // receiver, that UA would slip through the single-receiver membership check; so a
-                // transparent receiver is unconditionally disqualifying here, exactly as a foreign
+            Address::Unified(ua)
+                if ua.transparent().is_some()
+                    || ua.has_pq_transparent()
+                    || !ua.unknown().is_empty() =>
+            {
+                // A transparent, PQ-transparent, or unknown receiver is itself a splice zecd can
+                // never have issued: zecd receives only into Sapling/Orchard inside UAs, so it
+                // never puts any other receiver in a UA it hands out. An attacker can therefore
+                // staple *their* transparent or PQ-transparent receiver onto the victim's
+                // Orchard/Sapling receiver - the shielded receiver is genuinely the wallet's, but
+                // a transparent-preferring or PQ-paying sender pays the attacker. Since the
+                // count-shielded-receivers test below sees only one shielded receiver, that UA
+                // would slip through the single-receiver membership check; so any non-shielded or
+                // unknown receiver is unconditionally disqualifying here, exactly as a foreign
                 // shielded receiver is in the two-shielded case.
                 false
             }
@@ -2446,6 +2451,8 @@ mod tests {
             ua_high.orchard().cloned(),
             ua_low.sapling().cloned(),
             None,
+            None,
+            None,
         )
         .unwrap();
         assert!(
@@ -2466,6 +2473,8 @@ mod tests {
         let mixed = UnifiedAddress::from_receivers(
             ua_low.orchard().cloned(),
             other_ua.sapling().cloned(),
+            None,
+            None,
             None,
         )
         .unwrap();

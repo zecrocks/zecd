@@ -71,8 +71,9 @@ impl ZNetwork {
     pub fn protocol_version(&self) -> u32 {
         use NetworkUpgrade::*;
         // Newest first; the first one this network schedules decides.
-        const NEWEST_FIRST: [NetworkUpgrade; 11] = [
-            Nu7, Nu6_3, Nu6_2, Nu6_1, Nu6, Nu5, Canopy, Heartwood, Blossom, Sapling, Overwinter,
+        const NEWEST_FIRST: [NetworkUpgrade; 12] = [
+            Nu8, Nu7, Nu6_3, Nu6_2, Nu6_1, Nu6, Nu5, Canopy, Heartwood, Blossom, Sapling,
+            Overwinter,
         ];
         let mainnet = matches!(self, ZNetwork::Main);
         let Some(newest) = NEWEST_FIRST
@@ -82,6 +83,7 @@ impl ZNetwork {
             return 170_002;
         };
         let (main, test) = match newest {
+            Nu8 => (170_210, 170_200),
             Nu7 => (170_190, 170_180),
             Nu6_3 => (170_160, 170_160),
             Nu6_2 => (170_150, 170_150),
@@ -103,7 +105,7 @@ impl ZNetwork {
 }
 
 /// Every network upgrade this build knows, oldest first.
-pub const NETWORK_UPGRADES: [NetworkUpgrade; 11] = [
+pub const NETWORK_UPGRADES: [NetworkUpgrade; 12] = [
     NetworkUpgrade::Overwinter,
     NetworkUpgrade::Sapling,
     NetworkUpgrade::Blossom,
@@ -115,6 +117,7 @@ pub const NETWORK_UPGRADES: [NetworkUpgrade; 11] = [
     NetworkUpgrade::Nu6_2,
     NetworkUpgrade::Nu6_3,
     NetworkUpgrade::Nu7,
+    NetworkUpgrade::Nu8,
 ];
 
 /// An upgrade's display name as zcashd and zebra spell it in `getblockchaininfo.upgrades`
@@ -132,6 +135,7 @@ pub fn upgrade_name(nu: NetworkUpgrade) -> &'static str {
         NetworkUpgrade::Nu6_2 => "NU6.2",
         NetworkUpgrade::Nu6_3 => "NU6.3",
         NetworkUpgrade::Nu7 => "NU7",
+        NetworkUpgrade::Nu8 => "NU8",
     }
 }
 
@@ -222,6 +226,18 @@ pub fn regtest() -> ZNetwork {
             ),
         }
     }
+    // NU8, from `ZECD_REGTEST_NU8_HEIGHT`, on the same terms as NU7 above: upgrades activate
+    // in order, so NU8 requires NU7 scheduled strictly below it.
+    let nu8 = regtest_height_from_env("ZECD_REGTEST_NU8_HEIGHT", "NU8");
+    if let Some(nu8) = nu8 {
+        match nu7 {
+            Some(nu7) if nu7 < nu8 => {}
+            _ => panic!(
+                "ZECD_REGTEST_NU8_HEIGHT ({nu8}) needs ZECD_REGTEST_NU7_HEIGHT set to a lower \
+                 height (got {nu7:?}): network upgrades activate in order"
+            ),
+        }
+    }
     ZNetwork::Regtest(LocalNetwork {
         overwinter: h,
         sapling: h,
@@ -234,6 +250,7 @@ pub fn regtest() -> ZNetwork {
         nu6_2: nu62,
         nu6_3: nu63,
         nu7,
+        nu8,
     })
 }
 
@@ -256,6 +273,20 @@ fn regtest_height_from_env(var: &str, upgrade: &str) -> Option<BlockHeight> {
 mod tests {
     use super::*;
     use zcash_protocol::consensus::BranchId;
+
+    #[test]
+    fn nu8_branch_changes_at_activation() {
+        for (net, activation) in [(ZNetwork::Main, 3_685_000), (ZNetwork::Test, 4_726_000)] {
+            for (height, expected) in [
+                (activation - 1, u32::from(BranchId::Nu7)),
+                (activation, 0x42e1_3092),
+                (activation + 1, 0x42e1_3092),
+            ] {
+                let branch = BranchId::for_height(&net, BlockHeight::from_u32(height));
+                assert_eq!(u32::from(branch), expected, "{net:?} at {height}");
+            }
+        }
+    }
 
     #[test]
     fn names_and_parse_roundtrip() {
@@ -312,15 +343,14 @@ mod tests {
         }
     }
 
-    /// The reported protocol version follows the newest upgrade this build schedules: NU7 on
-    /// both public networks, which ZIP 204 numbers differently (170180 testnet, 170190 mainnet).
+    /// ZIP 204 assigns a different NU8 protocol version to each public network.
     #[test]
     fn protocol_version_follows_the_newest_scheduled_upgrade() {
-        assert_eq!(ZNetwork::Test.protocol_version(), 170_180);
-        assert_eq!(ZNetwork::Main.protocol_version(), 170_190);
+        assert_eq!(ZNetwork::Test.protocol_version(), 170_200);
+        assert_eq!(ZNetwork::Main.protocol_version(), 170_210);
 
         let h = |n| Some(BlockHeight::from_u32(n));
-        let local = |nu6_3, nu7| {
+        let local = |nu6_3, nu7, nu8| {
             ZNetwork::Regtest(LocalNetwork {
                 overwinter: h(1),
                 sapling: h(1),
@@ -333,12 +363,14 @@ mod tests {
                 nu6_2: h(4),
                 nu6_3,
                 nu7,
+                nu8,
             })
         };
         // Regtest takes testnet's numbers, and an upgrade it does not schedule does not count.
-        assert_eq!(local(None, None).protocol_version(), 170_150);
-        assert_eq!(local(h(8), None).protocol_version(), 170_160);
-        assert_eq!(local(h(8), h(12)).protocol_version(), 170_180);
+        assert_eq!(local(None, None, None).protocol_version(), 170_150);
+        assert_eq!(local(h(8), None, None).protocol_version(), 170_160);
+        assert_eq!(local(h(8), h(12), None).protocol_version(), 170_180);
+        assert_eq!(local(h(8), h(12), h(16)).protocol_version(), 170_200);
     }
 
     /// The schedule lists what the network activates, oldest first, under the names nodes use,
@@ -347,11 +379,20 @@ mod tests {
     fn scheduled_upgrades_follow_the_network() {
         let main = scheduled_upgrades(&ZNetwork::Main);
         assert_eq!(main.first().map(|u| u.name), Some("Overwinter"));
-        let nu7 = main.last().expect("mainnet schedules upgrades");
-        assert_eq!(nu7.name, "NU7");
-        assert_eq!(nu7.branch_id, u32::from(BranchId::Nu7));
-        assert_eq!(nu7.activation_height, 3_543_405);
+        let nu8 = main.last().expect("mainnet schedules upgrades");
+        assert_eq!(nu8.name, "NU8");
+        assert_eq!(nu8.branch_id, u32::from(BranchId::Nu8));
+        assert_eq!(nu8.activation_height, 3_685_000);
         assert!(main
+            .windows(2)
+            .all(|w| w[0].activation_height <= w[1].activation_height));
+
+        let test = scheduled_upgrades(&ZNetwork::Test);
+        let nu8 = test.last().expect("testnet schedules upgrades");
+        assert_eq!(nu8.name, "NU8");
+        assert_eq!(nu8.branch_id, u32::from(BranchId::Nu8));
+        assert_eq!(nu8.activation_height, 4_726_000);
+        assert!(test
             .windows(2)
             .all(|w| w[0].activation_height <= w[1].activation_height));
 
@@ -368,6 +409,7 @@ mod tests {
             nu6_2: h(4),
             nu6_3: h(8),
             nu7: None,
+            nu8: None,
         });
         let names: Vec<_> = scheduled_upgrades(&without_nu7)
             .into_iter()
@@ -375,6 +417,7 @@ mod tests {
             .collect();
         assert_eq!(names.last(), Some(&"NU6.3"));
         assert!(!names.contains(&"NU7"));
+        assert!(!names.contains(&"NU8"));
     }
 
     #[test]

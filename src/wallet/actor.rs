@@ -2178,19 +2178,67 @@ fn build_signed_transparent_tx(
 /// zcashd's `transparent_limit = 0` means "as many as will fit", which is that minimum.
 const MERGE_MAX_TRANSPARENT_INPUTS: usize = (2_000_000 * 10 / 100) / 150;
 
-/// The exact ZIP-317 fee for a fully-transparent merge: `n_in` standard P2PKH inputs and ONE
-/// transparent output of `out_bytes` serialized bytes, no change. The logical action count is
-/// `max(n_in, ceil(out_bytes / p2pkh_out_size))`, floored at `grace`, times `marginal` - the
-/// same arithmetic as `select_transparent_inputs`'s fee closure, which the transaction
-/// `Builder` requires to balance exactly.
-fn merge_transparent_fee(
+/// The exact ZIP-317 fee for `n_in` standard P2PKH transparent inputs and transparent outputs
+/// summing to `out_bytes` serialized bytes, at `target_height` on `net`. Delegates directly to
+/// `StandardFeeRule::Zip317` with `InputSize::for_legacy_spend_at` so pre-NU8 (150 B / 150 B per
+/// action) and NU8+ (152 B with v7 `sighashInfo` / 160 B per action) match `Builder::get_fee`
+/// identically.
+fn transparent_fee_for_p2pkh_inputs(
+    net: &ZNetwork,
+    target_height: BlockHeight,
     n_in: usize,
     out_bytes: usize,
-    p2pkh_out_size: usize,
-    marginal: u64,
-    grace: usize,
-) -> u64 {
-    marginal * grace.max(n_in.max(out_bytes.div_ceil(p2pkh_out_size))) as u64
+) -> Option<u64> {
+    let input_size =
+        transparent_fees::InputSize::STANDARD_P2PKH.for_legacy_spend_at(net, target_height);
+    StandardFeeRule::Zip317
+        .fee_required(
+            net,
+            target_height,
+            std::iter::repeat_n(input_size, n_in),
+            [out_bytes],
+            0,
+            0,
+            0,
+            0,
+        )
+        .ok()
+        .map(u64::from)
+}
+
+/// The exact ZIP-317 fee for a fully-transparent merge: `n_in` standard P2PKH inputs and ONE
+/// transparent output of `out_bytes` serialized bytes, no change. Matches `Builder::get_fee`
+/// across both pre-NU8 and NU8+.
+fn merge_transparent_fee(
+    net: &ZNetwork,
+    target_height: BlockHeight,
+    n_in: usize,
+    out_bytes: usize,
+) -> Result<u64, RpcError> {
+    transparent_fee_for_p2pkh_inputs(net, target_height, n_in, out_bytes)
+        .ok_or_else(|| RpcError::wallet("transparent merge fee overflowed"))
+}
+
+/// Refuse to execute a t→t merge plan once the consensus branch has changed since planning.
+/// `z_mergetoaddress` prices the fee at plan time, and blocks can arrive before the operation
+/// runs. NU8 changes the ZIP 317 transparent input size, so a plan priced before NU8 can carry a
+/// fee the builder rejects after it. The proposal-based merge shapes get the same answer from the
+/// wallet library's acceptance check, through `classify_wallet_err`.
+fn check_merge_plan_branch(
+    net: &ZNetwork,
+    planned: TargetHeight,
+    current: TargetHeight,
+) -> Result<(), RpcError> {
+    let planned_branch = BranchId::for_height(net, BlockHeight::from(planned));
+    let current_branch = BranchId::for_height(net, BlockHeight::from(current));
+    if planned_branch == current_branch {
+        return Ok(());
+    }
+    Err(RpcError::wallet(format!(
+        "The merge was planned for {planned_branch:?}, but {current_branch:?} is active at the \
+         candidate height. Nothing was sent; send again to build it against the current chain \
+         tip."
+    )))
 }
 
 /// Resolve the output pool a shielded `z_mergetoaddress` destination pays into, mirroring
@@ -2288,58 +2336,41 @@ impl<NoteRef> NoteRetention<NoteRef> for RetainAllNotes {
     }
 }
 
-/// Map a `create_proposed_transactions` failure on a merge plan onto the RPC error surface:
-/// shortfalls (a selected input spent by a racing send) are `-6`, everything else `-4`.
-fn classify_merge_execute_err<E: std::fmt::Display>(e: E) -> RpcError {
-    let s = e.to_string();
-    if s.to_lowercase().contains("insufficient") {
-        RpcError::insufficient_funds(s)
-    } else {
-        RpcError::wallet(s)
-    }
-}
-
 /// ZIP-317-aware greedy selection over `values_desc` (UTXO values, largest first) for a fully
 /// transparent send. Returns `(num_selected, change, fee, has_change)`, or `None` if the inputs
 /// cannot cover `recipients_total` plus the fee.
 ///
-/// The fee is computed exactly as the transaction `Builder` does for a transaction whose inputs are
-/// all standard P2PKH (which the wallet's received UTXOs always are, since `getnewaddress` only
-/// hands out P2PKH receivers): the ZIP-317 logical action count is
-/// `max(n_in, ceil(total_output_bytes / p2pkh_out_size))`, floored at `grace`, times `marginal`.
+/// The fee is computed via `StandardFeeRule::Zip317` with `InputSize::for_legacy_spend_at` so it
+/// matches `Builder::get_fee` exactly both before NU8 (150 B / 150 B per action) and from NU8 on
+/// (152 B / 160 B per action, where 20 inputs price at 19 actions rather than 20).
 /// `recip_out_size` is the summed serialized size of the recipient outputs (so P2SH recipients are
 /// priced correctly) and `change_out_size` is the size of the (P2PKH) change output. The `Builder`
 /// requires the value balance to equal the fee *exactly*, so we either keep a transparent change
 /// output sized to make that hold (`has_change`), or emit no change when an exact-cover transaction
 /// balances at the lower no-change fee.
-#[allow(clippy::too_many_arguments)]
 fn select_transparent_inputs(
+    net: &ZNetwork,
+    target_height: BlockHeight,
     values_desc: &[u64],
     recipients_total: u64,
     recip_out_size: usize,
     change_out_size: usize,
-    p2pkh_out_size: usize,
-    marginal: u64,
-    grace: usize,
 ) -> Option<(usize, u64, u64, bool)> {
-    // ZIP-317 output actions: ceil(total transparent output bytes / standard P2PKH output size).
-    // Inputs are all standard P2PKH, so their action count is exactly `n_in`.
-    let fee_for = |n_in: usize, out_bytes: usize| -> u64 {
-        let out_actions = out_bytes.div_ceil(p2pkh_out_size);
-        marginal * grace.max(n_in.max(out_actions)) as u64
+    let fee_for = |n_in: usize, out_bytes: usize| -> Option<u64> {
+        transparent_fee_for_p2pkh_inputs(net, target_height, n_in, out_bytes)
     };
     let mut total: u64 = 0;
     for (i, v) in values_desc.iter().enumerate() {
         total += v;
         let n_in = i + 1;
-        let fee_c = fee_for(n_in, recip_out_size + change_out_size);
+        let fee_c = fee_for(n_in, recip_out_size + change_out_size)?;
         if total >= recipients_total + fee_c {
             let change = total - recipients_total - fee_c;
             if change > 0 {
                 return Some((n_in, change, fee_c, true));
             }
             // change == 0: an exact no-change transaction may balance at the lower fee.
-            let fee_n = fee_for(n_in, recip_out_size);
+            let fee_n = fee_for(n_in, recip_out_size)?;
             if total == recipients_total + fee_n {
                 return Some((n_in, 0, fee_n, false));
             }
@@ -2347,7 +2378,7 @@ fn select_transparent_inputs(
             // input pushes the change above zero on the next pass.
         } else {
             // The "spend (almost) everything" case: no change, paying the exact fee.
-            let fee_n = fee_for(n_in, recip_out_size);
+            let fee_n = fee_for(n_in, recip_out_size)?;
             if total == recipients_total + fee_n {
                 return Some((n_in, 0, fee_n, false));
             }
@@ -2356,11 +2387,125 @@ fn select_transparent_inputs(
     None
 }
 
-/// If *every* payment in `request` targets a bare transparent (P2PKH/P2SH) address, return the
-/// parsed `(address, amount)` recipients - the signal that `do_send` should take the
-/// fully-transparent build path. Returns `Ok(None)` if any recipient has a shielded receiver (so
-/// the caller falls back to the shielded proposal path), or if the request has no payments. A
-/// payment missing an amount is `-8`.
+/// Defensive no-progress guard shared by both the delegated and manual `z_mergetoaddress` paths:
+/// if a **self-merge** (`dest_is_mine`) selected only 1 note that is already in `dest_pool` while
+/// other eligible notes remain unmerged, refuse rather than burning fees in a self-merge loop.
+/// External sweeps (`!dest_is_mine`) remove the note from our wallet and always make progress.
+fn guard_merge_no_progress(
+    dest_is_mine: bool,
+    merging_notes: u64,
+    remaining_notes: u64,
+    single_pool: Option<ShieldedPool>,
+    dest_pool: PoolType,
+) -> Result<(), RpcError> {
+    if dest_is_mine
+        && merging_notes == 1
+        && remaining_notes > 0
+        && single_pool.is_some_and(|p| PoolType::Shielded(p) == dest_pool)
+    {
+        return Err(RpcError::wallet(
+            "Merge round would re-spend a single note already in the destination pool without \
+             consolidating remaining notes.",
+        ));
+    }
+    Ok(())
+}
+
+/// One side of ZIP 219's split: from NU8, a transaction cannot spend Sapling notes together
+/// with Orchard or Ironwood notes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MergeFamily {
+    Sapling,
+    /// Orchard and Ironwood notes.
+    Orchard,
+}
+
+impl MergeFamily {
+    /// The pools of `pools` that this family spends from.
+    fn pools(self, pools: &[ShieldedPool]) -> Vec<ShieldedPool> {
+        pools
+            .iter()
+            .copied()
+            .filter(|p| (*p == ShieldedPool::Sapling) == (self == MergeFamily::Sapling))
+            .collect()
+    }
+}
+
+/// The families a shielded merge round tries, in order, when the wallet holds notes on both
+/// sides of ZIP 219's split after NU8. Returns an empty slice for any other round.
+///
+/// If the larger family won, a self-merge into an Orchard-family destination would re-select
+/// its own consolidated note every round and never drain Sapling. So the round tries Sapling
+/// first. If the Sapling notes cannot pay their own merge fee, the round falls back to the
+/// Orchard family instead of failing. A Sapling destination never falls back, because ZIP 219
+/// lets only Sapling inputs fund it.
+fn nu8_mixed_merge_families(
+    nu8_active: bool,
+    dest_pool: PoolType,
+    sapling_n: usize,
+    orchard_family_n: usize,
+) -> &'static [MergeFamily] {
+    if !nu8_active || sapling_n == 0 || orchard_family_n == 0 {
+        &[]
+    } else if dest_pool == PoolType::SAPLING {
+        &[MergeFamily::Sapling]
+    } else {
+        &[MergeFamily::Sapling, MergeFamily::Orchard]
+    }
+}
+
+/// Run `attempt` on each family in `families` and return the first result that is not an
+/// insufficient-funds (`-6`) error. The last family's result is returned whatever it is.
+/// `families` must not be empty.
+fn first_merge_family_that_pays<T>(
+    families: &[MergeFamily],
+    mut attempt: impl FnMut(MergeFamily) -> Result<T, RpcError>,
+) -> Result<T, RpcError> {
+    let (last, earlier) = families
+        .split_last()
+        .ok_or_else(|| RpcError::misc("no merge input family to try".to_string()))?;
+    for &family in earlier {
+        match attempt(family) {
+            Err(e) if e.code == codes::RPC_WALLET_INSUFFICIENT_FUNDS => {}
+            result => return result,
+        }
+    }
+    attempt(*last)
+}
+
+/// Extract a single legacy transparent receiver if `addr` is a bare transparent address or a
+/// transparent-only Unified Address (ZIP 316 R2 `tu...` with only a legacy P2PKH/P2SH receiver
+/// and no expiry metadata). Rejects PQ-transparent-only UAs and UAs with expiry metadata up front
+/// with `-8` so the transparent builder never bypasses address metadata restrictions.
+fn single_legacy_transparent(addr: &Address) -> Result<Option<TransparentAddress>, RpcError> {
+    if crate::address::has_expiry_metadata(addr) {
+        return Err(RpcError::invalid_parameter(
+            "Unified addresses with expiry metadata are not yet supported by zecd.",
+        ));
+    }
+    if crate::address::is_pq_transparent_only(addr) {
+        return Err(RpcError::invalid_parameter(
+            "Cannot pay a post-quantum-transparent-only unified address: PQ transparent outputs \
+             are not yet supported by zecd.",
+        ));
+    }
+    match addr {
+        Address::Transparent(t) => Ok(Some(*t)),
+        Address::Unified(ua)
+            if !crate::address::has_shielded_receiver(addr)
+                && !ua.has_pq_transparent()
+                && ua.unknown().is_empty() =>
+        {
+            Ok(ua.transparent().copied())
+        }
+        _ => Ok(None),
+    }
+}
+
+/// If every payment in `request` targets a legacy transparent destination (either a bare
+/// transparent address or a legacy-transparent-only Unified Address with no expiry metadata),
+/// return the `(address, amount)` list so the fully-transparent send path can handle it without
+/// touching any shielded pool. Returns `Ok(None)` if any recipient can receive shielded funds.
 fn transparent_only_recipients(
     net: &ZNetwork,
     request: &TransactionRequest,
@@ -2377,16 +2522,16 @@ fn transparent_only_recipients(
             .clone()
             .convert_if_network::<Address>(net.network_type())
             .map_err(|e| RpcError::invalid_parameter(format!("invalid recipient address: {e}")))?;
-        match addr {
-            Address::Transparent(t) => {
+        match single_legacy_transparent(&addr)? {
+            Some(t) => {
                 let amount = payment.amount().ok_or_else(|| {
                     RpcError::invalid_parameter("a send amount is required for each recipient")
                 })?;
                 out.push((t, amount));
             }
-            // Any shielded (or unified, or TEX) recipient means this is not a fully transparent
-            // send; fall back to the shielded proposal path.
-            _ => return Ok(None),
+            // Any shielded (or TEX) recipient means this is not a fully transparent send; fall
+            // back to the shielded proposal path.
+            None => return Ok(None),
         }
     }
     Ok(Some(out))
@@ -4616,7 +4761,7 @@ impl WalletActor {
         account_id: AccountUuid,
     ) -> Option<zcash_transparent::keys::ExternalIvk> {
         let account = self.db_data.get_account(account_id).ok()??;
-        account.uivk().transparent().clone()
+        account.uivk().p2pkh().cloned()
     }
 
     /// Accept a view wallet into this shard, for import on the next connected pass.
@@ -5962,7 +6107,7 @@ impl WalletActor {
                 BundlePadding::DEFAULT,
             )
             .map_err(|e| {
-                enrich_insufficient_funds(db, &engine_dir, scope, policy, classify_pczt_err(e))
+                enrich_insufficient_funds(db, &engine_dir, scope, policy, classify_wallet_err(e))
             })?;
             Ok((pczt, orchard_circuit, shape, start.elapsed()))
         })
@@ -6201,6 +6346,7 @@ impl WalletActor {
                     ),
                 );
                 let input_selector = GreedyInputSelector::new();
+                let pays_sapling = request_pays_sapling_output(&net, &request);
                 let proposal = propose_transfer(
                     db,
                     &net,
@@ -6221,7 +6367,9 @@ impl WalletActor {
                     None,
                 )
                 .map_err(|e| {
-                    enrich_insufficient_funds(db, &engine_dir, scope, policy, classify_err(e))
+                    let err =
+                        enrich_insufficient_funds(db, &engine_dir, scope, policy, classify_err(e));
+                    append_zip219_sapling_hint(db, &net, policy, pays_sapling, err)
                 })?;
                 enforce_single_step(&proposal)?;
                 if privacy == SendPrivacy::FullPrivacy {
@@ -6594,11 +6742,6 @@ impl WalletActor {
 
         let (txid, raw): (TxId, Vec<u8>) =
             tokio::task::block_in_place(move || -> Result<_, RpcError> {
-                let fee_rule = Zip317FeeRule::standard();
-                let marginal = u64::from(fee_rule.marginal_fee());
-                let grace = fee_rule.grace_actions();
-                let p2pkh_out_size = fee_rule.p2pkh_standard_output_size();
-
                 let (target_height, _anchor) = db
                     .get_target_and_anchor_heights(std::num::NonZeroU32::MIN)
                     .map_err(RpcError::database_internal)?
@@ -6677,13 +6820,12 @@ impl WalletActor {
                 let values: Vec<u64> = utxos.iter().map(|u| u64::from(u.value())).collect();
                 let (n_selected, change_amount, fee_amount, has_change) =
                     select_transparent_inputs(
+                        &net,
+                        BlockHeight::from(target_height),
                         &values,
                         recipients_total,
                         recip_out_size,
                         change_out_size,
-                        p2pkh_out_size,
-                        marginal,
-                        grace,
                     )
                     .ok_or_else(|| {
                         // As above: excluded mature coinbase may be exactly what the caller
@@ -6900,14 +7042,7 @@ impl WalletActor {
                         ..Default::default()
                     },
                 )),
-                _ => {
-                    let s = e.to_string();
-                    if s.to_lowercase().contains("insufficient") {
-                        RpcError::insufficient_funds(s)
-                    } else {
-                        RpcError::wallet(s)
-                    }
-                }
+                _ => classify_wallet_err(e),
             }
         })?;
 
@@ -6976,14 +7111,7 @@ impl WalletActor {
                     &proposal,
                     None,
                 )
-                .map_err(|e| {
-                    let s = e.to_string();
-                    if s.to_lowercase().contains("insufficient") {
-                        RpcError::insufficient_funds(s)
-                    } else {
-                        RpcError::wallet(s)
-                    }
-                })?;
+                .map_err(classify_wallet_err)?;
                 if txids.len() > 1 {
                     return Err(RpcError::wallet(
                         "multi-transaction proposals are not supported",
@@ -7049,6 +7177,8 @@ impl WalletActor {
         let policy = self.confirmations_policy;
         let orchard_action_limit = self.spend_limits.orchard_action_limit();
         let max_tx_bytes = self.spend_limits.max_tx_bytes();
+        let engine_dir = self.engine_dir.clone();
+        let scope = self.scope();
         let db = &mut self.db_data;
 
         let (target_height, anchor_height) = db
@@ -7071,10 +7201,7 @@ impl WalletActor {
                     "Invalid parameter, unknown address format: {e}"
                 ))
             })?;
-        let dest_transparent: Option<TransparentAddress> = match &dest_addr {
-            Address::Transparent(t) => Some(*t),
-            _ => None,
-        };
+        let dest_transparent: Option<TransparentAddress> = single_legacy_transparent(&dest_addr)?;
 
         match source {
             MergeSource::Transparent(addrs) => {
@@ -7162,16 +7289,14 @@ impl WalletActor {
 
                 let work = if let Some(to_t) = dest_transparent {
                     // t→t: exact ZIP-317 fee for n P2PKH inputs and one transparent output,
-                    // matching the transaction `Builder`'s own arithmetic (see
-                    // `select_transparent_inputs`; there is no change output here).
-                    let fee_rule = Zip317FeeRule::standard();
+                    // matching the transaction `Builder`'s own arithmetic across both pre-NU8
+                    // and NU8+ (there is no change output here).
                     let fee = merge_transparent_fee(
+                        &net,
+                        BlockHeight::from(target_height),
                         utxos.len(),
                         transparent_txout_size(&to_t),
-                        fee_rule.p2pkh_standard_output_size(),
-                        u64::from(fee_rule.marginal_fee()),
-                        fee_rule.grace_actions(),
-                    );
+                    )?;
                     let amount = merging_value
                         .checked_sub(fee)
                         .filter(|a| *a > 0)
@@ -7188,6 +7313,7 @@ impl WalletActor {
                             .map_err(|e| RpcError::misc(format!("merge amount: {e}")))?,
                         fee: Zatoshis::from_u64(fee)
                             .map_err(|e| RpcError::misc(format!("merge fee: {e}")))?,
+                        target_height,
                     }
                 } else {
                     // t→z: a hand-built single-step proposal, the general-funds analogue of
@@ -7201,9 +7327,10 @@ impl WalletActor {
                         .fee_required(
                             &net,
                             BlockHeight::from(target_height),
-                            utxos
-                                .iter()
-                                .map(transparent_fees::InputView::serialized_size),
+                            utxos.iter().map(|u| {
+                                transparent_fees::InputView::serialized_size(u)
+                                    .for_legacy_spend_at(&net, BlockHeight::from(target_height))
+                            }),
                             std::iter::empty::<usize>(),
                             0,
                             sapling_out,
@@ -7271,7 +7398,10 @@ impl WalletActor {
                         false,
                         ironwood_active,
                     )
-                    .map_err(|e| RpcError::wallet(format!("merge proposal invalid: {e}")))?;
+                    .map_err(classify_proposal_err)?;
+                    proposal
+                        .validate_for_proposed_target(&net)
+                        .map_err(classify_proposal_err)?;
                     enforce_orchard_action_limit(
                         &proposal,
                         proposal_branch(&net, &proposal),
@@ -7311,7 +7441,9 @@ impl WalletActor {
                     )
                     .map_err(RpcError::database_internal)?;
                 let sapling_n = notes.sapling().len();
-                let orchard_family_n = notes.orchard().len() + notes.ironwood().len();
+                let orchard_n = notes.orchard().len();
+                let ironwood_n = notes.ironwood().len();
+                let orchard_family_n = orchard_n + ironwood_n;
                 let eligible_count = (sapling_n + orchard_family_n) as u64;
                 let eligible_value = u64::from(
                     notes
@@ -7370,6 +7502,38 @@ impl WalletActor {
                     || (sapling_n + orchard_family_n + 2 <= tx_size::ZIP218_SHIELDED_BUDGET
                         && sapling_n + 2 <= tx_size::ZIP218_SAPLING_LIMIT);
 
+                let nu8_active =
+                    net.is_nu_active(NetworkUpgrade::Nu8, BlockHeight::from(target_height));
+                let dest_pool: PoolType = match dest_transparent {
+                    Some(_) => PoolType::Transparent,
+                    None => merge_shielded_destination_pool(&dest_addr, ironwood_active)?,
+                };
+                let dest_is_mine =
+                    super::read::is_mine(net, &engine_dir, scope, &to_address.encode());
+                // Under `FullPrivacy`, Orchard and Ironwood are distinct value pools (crossing
+                // between them leaks the amount via `valueBalance`). When merging into a shielded
+                // destination pool `dp` that holds spendable notes in `pools`, narrow selection
+                // strictly to `dp` so legacy Orchard V2 notes cannot poison a legal Ironwood-only
+                // consolidation (and vice versa).
+                let full_privacy_pool: Option<ShieldedPool> = if privacy == SendPrivacy::FullPrivacy
+                {
+                    match dest_pool {
+                        PoolType::Shielded(dp)
+                            if pools.contains(&dp)
+                                && match dp {
+                                    ShieldedPool::Sapling => sapling_n > 0,
+                                    ShieldedPool::Orchard => orchard_n > 0,
+                                    ShieldedPool::Ironwood => ironwood_n > 0,
+                                } =>
+                        {
+                            Some(dp)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
                 if sapling_n + orchard_family_n <= limit
                     && family_fits_action_limit
                     && fits_size_ceiling
@@ -7377,28 +7541,46 @@ impl WalletActor {
                 {
                     // No limit binds: delegate the whole proposal (selection, fee, pool
                     // routing, TEX rejection) to librustzcash's send-max primitive.
-                    let proposal = propose_send_max_transfer::<_, _, _, Infallible>(
-                        db,
-                        &net,
-                        account_id,
-                        &pools,
-                        &StandardFeeRule::Zip317,
-                        to_address.clone(),
-                        memo,
-                        MaxSpendMode::MaxSpendable,
-                        policy,
-                        &LockedInputPolicy::default(),
-                        // zecd does not lock inputs: the single-writer actor serializes sends.
-                        None,
-                    )
-                    .map_err(|e| {
-                        let s = e.to_string();
-                        if s.to_lowercase().contains("insufficient") {
-                            RpcError::insufficient_funds(s)
-                        } else {
-                            RpcError::wallet(s)
-                        }
-                    })?;
+                    let mut propose = |spend_pools: &[ShieldedPool]| {
+                        propose_send_max_transfer::<_, _, _, Infallible>(
+                            db,
+                            &net,
+                            account_id,
+                            spend_pools,
+                            &StandardFeeRule::Zip317,
+                            to_address.clone(),
+                            memo.clone(),
+                            MaxSpendMode::MaxSpendable,
+                            policy,
+                            &LockedInputPolicy::default(),
+                            // zecd does not lock inputs: the single-writer actor serializes
+                            // sends.
+                            None,
+                        )
+                        .map_err(classify_greedy_err)
+                    };
+                    // Under `FullPrivacy` with notes in `dest_pool`, restrict strictly to that
+                    // single pool. Otherwise, under NU8 (ZIP 219), `propose_send_max_transfer`
+                    // cannot combine Sapling inputs with Orchard/Ironwood inputs, so it builds
+                    // one proposal per pool family and picks whichever delivers higher value.
+                    // `nu8_mixed_merge_families` names the families explicitly instead, Sapling
+                    // first, so a self-merge drains Sapling before it consolidates the Orchard
+                    // family.
+                    let mixed_families = nu8_mixed_merge_families(
+                        nu8_active,
+                        dest_pool,
+                        sapling_n,
+                        orchard_family_n,
+                    );
+                    let proposal = if let Some(dp) = full_privacy_pool {
+                        propose(&[dp])?
+                    } else if mixed_families.is_empty() {
+                        propose(&pools)?
+                    } else {
+                        first_merge_family_that_pays(mixed_families, |family| {
+                            propose(&family.pools(&pools))
+                        })?
+                    };
                     // The input pools are only known now: enforce FullPrivacy's no-cross-pool
                     // rule (and the action-limit backstop) on the built proposal, as `do_send`
                     // does.
@@ -7416,159 +7598,238 @@ impl WalletActor {
                         max_tx_bytes,
                     )?;
                     enforce_zip218_budget(&proposal, &net)?;
+                    // Derive the merged and remaining counts from the proposal's actual inputs
+                    // rather than assuming every eligible note was consumed (under NU8 only one
+                    // pool family is merged per round).
+                    let (merging_notes, merging_shielded_value) = proposal
+                        .steps()
+                        .head
+                        .shielded_inputs()
+                        .map(|si| {
+                            let count = si.notes().len() as u64;
+                            let value: u64 =
+                                si.notes().iter().map(|n| u64::from(n.note().value())).sum();
+                            (count, value)
+                        })
+                        .unwrap_or((0, 0));
+                    let remaining_notes = eligible_count.saturating_sub(merging_notes);
+                    let single_pool = proposal
+                        .steps()
+                        .head
+                        .shielded_inputs()
+                        .map(|si| si.notes().first().note().pool());
+                    guard_merge_no_progress(
+                        dest_is_mine,
+                        merging_notes,
+                        remaining_notes,
+                        single_pool,
+                        dest_pool,
+                    )?;
                     Ok(MergePlan {
                         work: MergeWork::NoteProposal(proposal),
                         merging_utxos: 0,
                         merging_transparent_value: 0,
-                        merging_notes: eligible_count,
-                        merging_shielded_value: eligible_value,
+                        merging_notes,
+                        merging_shielded_value,
                         remaining_utxos: 0,
                         remaining_transparent_value: 0,
-                        remaining_notes: 0,
-                        remaining_shielded_value: 0,
+                        remaining_notes,
+                        remaining_shielded_value: eligible_value
+                            .saturating_sub(merging_shielded_value),
                     })
                 } else {
-                    // A limit binds: manual truncated selection, one pool family per call (the
-                    // family holding more notes), smallest-first within it.
-                    let family_is_sapling = sapling_n >= orchard_family_n;
-                    let cap = if family_is_sapling {
-                        limit.min(sapling_bytes_cap)
-                    } else if orchard_action_limit > 0 {
-                        limit.min(orchard_action_limit).min(family_bytes_cap)
-                    } else {
-                        limit.min(family_bytes_cap)
+                    let out_sizes: Vec<usize> = match dest_transparent {
+                        Some(t) => vec![transparent_txout_size(&t)],
+                        None => vec![],
                     };
-                    // An upper bound only: the loop below shrinks to the exact budget.
-                    let cap = match (zip218_applies, family_is_sapling) {
-                        (false, _) => cap,
-                        (true, true) => cap.min(tx_size::ZIP218_SAPLING_LIMIT),
-                        (true, false) => cap.min(tx_size::ZIP218_SHIELDED_BUDGET),
-                    };
-                    // A ceiling too small for even one note is a configuration error, not an
-                    // empty selection: truncating to zero would surface as "insufficient
-                    // funds" against a wallet that plainly has some.
-                    if cap == 0 {
-                        return Err(RpcError::invalid_parameter(format!(
-                            "[spend] max_tx_bytes = {max_tx_bytes} is too small to merge even \
-                             one note; raise it (0 disables the ceiling)"
-                        )));
-                    }
-                    let mut fam: Vec<_> = notes
-                        .into_vec(&RetainAllNotes)
-                        .into_iter()
-                        .filter(|n| {
-                            let orchard_family = matches!(
-                                n.note().pool(),
-                                ShieldedPool::Orchard | ShieldedPool::Ironwood
-                            );
-                            family_is_sapling != orchard_family
-                        })
-                        .collect();
-                    fam.sort_by_key(|n| u64::from(n.note().value()));
-                    fam.truncate(cap);
-
-                    let (dest_pool, out_sizes): (PoolType, Vec<usize>) = match dest_transparent {
-                        Some(t) => (PoolType::Transparent, vec![transparent_txout_size(&t)]),
-                        None => (
-                            merge_shielded_destination_pool(&dest_addr, ironwood_active)?,
-                            vec![],
-                        ),
-                    };
-
-                    // Shrink the selection until the **built** action count fits the cap, rather
-                    // than assuming it equals the note count.
-                    //
-                    // `cap` above bounds notes, and those are the same number only while the
-                    // selection is one bundle. Post-NU6.3 they are not: a selection of legacy
-                    // Orchard V2 notes paying an Ironwood destination puts the spends in one
-                    // bundle and the payment output in another, so the payment costs an action
-                    // of its own instead of sharing one with a spend. A selection clamped to
-                    // exactly `orchard_action_limit` then builds one action over it - and
-                    // `enforce_orchard_action_limit`, which counts per bundle, refuses the
-                    // proposal this code just made. That is a wedge, not a retry: every round
-                    // clamps to the same number and fails the same way, on a wallet whose whole
-                    // reason for merging is that it has too many notes.
-                    //
-                    // So the loop asks `merge_action_counts` - the same function the fee is
-                    // priced from, and the counts the builder is configured with - and drops the
-                    // largest note until it fits. Bounded by the selection length, and normally
-                    // zero iterations: it bites only on a mixed-pool wallet at the cap. From NU7
-                    // the same counts are held to ZIP 218's shielded budget, which a selection
-                    // clamped to exactly the budget overruns by its destination output.
-                    let (sapling_spends, sapling_out, orchard_act, ironwood_act) = loop {
-                        let sapling_spends = fam
-                            .iter()
-                            .filter(|n| n.note().pool() == ShieldedPool::Sapling)
-                            .count();
-                        let orchard_spends = fam
-                            .iter()
-                            .filter(|n| n.note().pool() == ShieldedPool::Orchard)
-                            .count();
-                        let ironwood_spends = fam
-                            .iter()
-                            .filter(|n| n.note().pool() == ShieldedPool::Ironwood)
-                            .count();
-                        let (sapling_out, orchard_act, ironwood_act) = merge_action_counts(
-                            &net,
-                            target_height,
-                            dest_pool,
-                            sapling_spends,
-                            orchard_spends,
-                            ironwood_spends,
-                        )?;
-                        let within_action_limit = orchard_action_limit == 0
-                            || orchard_act + ironwood_act <= orchard_action_limit;
-                        let within_zip218 = !zip218_applies
-                            || tx_size::zip218_overflow(tx_size::TxShape {
-                                orchard_actions: orchard_act,
-                                ironwood_actions: ironwood_act,
-                                sapling_spends,
-                                sapling_outputs: sapling_out,
-                                ..Default::default()
-                            })
-                            .is_none();
-                        if within_action_limit && within_zip218 {
-                            break (sapling_spends, sapling_out, orchard_act, ironwood_act);
+                    // A limit binds: manual truncated selection, one pool family per round (or the
+                    // exact destination pool under `FullPrivacy` so Orchard V2 notes do not mix
+                    // into an Ironwood merge). Under NU8 (ZIP 219), a Sapling destination may only
+                    // be funded from Sapling inputs, and a mixed-pool round tries the families in
+                    // `nu8_mixed_merge_families` order.
+                    let families: &[MergeFamily] = if let Some(dp) = full_privacy_pool {
+                        if dp == ShieldedPool::Sapling {
+                            &[MergeFamily::Sapling]
+                        } else {
+                            &[MergeFamily::Orchard]
                         }
-                        // One note that still does not fit means the cap cannot express any
-                        // merge of this shape at all - a configuration answer, not a smaller
-                        // selection.
-                        if fam.len() <= 1 {
+                    } else if nu8_active && dest_pool == PoolType::SAPLING {
+                        if sapling_n == 0 {
+                            return Err(RpcError::invalid_parameter(ZIP219_SAPLING_DEPOSIT_MSG));
+                        }
+                        &[MergeFamily::Sapling]
+                    } else {
+                        match nu8_mixed_merge_families(
+                            nu8_active,
+                            dest_pool,
+                            sapling_n,
+                            orchard_family_n,
+                        ) {
+                            [] if sapling_n >= orchard_family_n => &[MergeFamily::Sapling],
+                            [] => &[MergeFamily::Orchard],
+                            mixed => mixed,
+                        }
+                    };
+                    let all_notes = notes.into_vec(&RetainAllNotes);
+                    // Select one family's notes and price the merge. A selection that cannot pay
+                    // its own fee is `-6`, which sends `first_merge_family_that_pays` to the next
+                    // family.
+                    let select_family = |family: MergeFamily| {
+                        let family_is_sapling = family == MergeFamily::Sapling;
+                        let cap = if family_is_sapling {
+                            limit.min(sapling_bytes_cap)
+                        } else if orchard_action_limit > 0 {
+                            limit.min(orchard_action_limit).min(family_bytes_cap)
+                        } else {
+                            limit.min(family_bytes_cap)
+                        };
+                        // An upper bound only: the loop below shrinks to the exact budget.
+                        let cap = match (zip218_applies, family_is_sapling) {
+                            (false, _) => cap,
+                            (true, true) => cap.min(tx_size::ZIP218_SAPLING_LIMIT),
+                            (true, false) => cap.min(tx_size::ZIP218_SHIELDED_BUDGET),
+                        };
+                        // A ceiling too small for even one note is a configuration error, not an
+                        // empty selection: truncating to zero would surface as "insufficient
+                        // funds" against a wallet that plainly has some.
+                        if cap == 0 {
                             return Err(RpcError::invalid_parameter(format!(
-                                "[spend] orchard_action_limit = {orchard_action_limit} is too \
-                                 small to merge even one note into this destination, which \
-                                 needs {} actions; raise it (0 disables the cap)",
-                                orchard_act + ironwood_act
+                                "[spend] max_tx_bytes = {max_tx_bytes} is too small to merge even \
+                                 one note; raise it (0 disables the ceiling)"
                             )));
                         }
-                        fam.pop();
+                        let mut fam: Vec<_> = all_notes
+                            .iter()
+                            .filter(|n| {
+                                if let Some(dp) = full_privacy_pool {
+                                    n.note().pool() == dp
+                                } else {
+                                    let orchard_family = matches!(
+                                        n.note().pool(),
+                                        ShieldedPool::Orchard | ShieldedPool::Ironwood
+                                    );
+                                    family_is_sapling != orchard_family
+                                }
+                            })
+                            .cloned()
+                            .collect();
+                        fam.sort_by_key(|n| u64::from(n.note().value()));
+                        fam.truncate(cap);
+
+                        // Shrink the selection until the **built** action count fits the cap,
+                        // rather than assuming it equals the note count.
+                        //
+                        // `cap` above bounds notes, and those are the same number only while the
+                        // selection is one bundle. Post-NU6.3 they are not: a selection of legacy
+                        // Orchard V2 notes paying an Ironwood destination puts the spends in one
+                        // bundle and the payment output in another, so the payment costs an
+                        // action of its own instead of sharing one with a spend. A selection
+                        // clamped to exactly `orchard_action_limit` then builds one action over
+                        // it - and `enforce_orchard_action_limit`, which counts per bundle,
+                        // refuses the proposal this code just made. That is a wedge, not a retry:
+                        // every round clamps to the same number and fails the same way, on a
+                        // wallet whose whole reason for merging is that it has too many notes.
+                        //
+                        // So the loop asks `merge_action_counts` - the same function the fee is
+                        // priced from, and the counts the builder is configured with - and drops
+                        // the largest note until it fits. Bounded by the selection length, and
+                        // normally zero iterations: it bites only on a mixed-pool wallet at the
+                        // cap. From NU7 the same counts are held to ZIP 218's shielded budget,
+                        // which a selection clamped to exactly the budget overruns by its
+                        // destination output.
+                        let (sapling_spends, sapling_out, orchard_act, ironwood_act) = loop {
+                            let sapling_spends = fam
+                                .iter()
+                                .filter(|n| n.note().pool() == ShieldedPool::Sapling)
+                                .count();
+                            let orchard_spends = fam
+                                .iter()
+                                .filter(|n| n.note().pool() == ShieldedPool::Orchard)
+                                .count();
+                            let ironwood_spends = fam
+                                .iter()
+                                .filter(|n| n.note().pool() == ShieldedPool::Ironwood)
+                                .count();
+                            let (sapling_out, orchard_act, ironwood_act) = merge_action_counts(
+                                &net,
+                                target_height,
+                                dest_pool,
+                                sapling_spends,
+                                orchard_spends,
+                                ironwood_spends,
+                            )?;
+                            let within_action_limit = orchard_action_limit == 0
+                                || orchard_act + ironwood_act <= orchard_action_limit;
+                            let within_zip218 = !zip218_applies
+                                || tx_size::zip218_overflow(tx_size::TxShape {
+                                    orchard_actions: orchard_act,
+                                    ironwood_actions: ironwood_act,
+                                    sapling_spends,
+                                    sapling_outputs: sapling_out,
+                                    ..Default::default()
+                                })
+                                .is_none();
+                            if within_action_limit && within_zip218 {
+                                break (sapling_spends, sapling_out, orchard_act, ironwood_act);
+                            }
+                            // One note that still does not fit means the cap cannot express any
+                            // merge of this shape at all - a configuration answer, not a smaller
+                            // selection.
+                            if fam.len() <= 1 {
+                                return Err(RpcError::invalid_parameter(format!(
+                                    "[spend] orchard_action_limit = {orchard_action_limit} is too \
+                                     small to merge even one note into this destination, which \
+                                     needs {} actions; raise it (0 disables the cap)",
+                                    orchard_act + ironwood_act
+                                )));
+                            }
+                            fam.pop();
+                        };
+                        let merging_count = fam.len() as u64;
+                        let remaining_notes = eligible_count.saturating_sub(merging_count);
+                        let single_pool = fam.first().map(|n| n.note().pool());
+                        guard_merge_no_progress(
+                            dest_is_mine,
+                            merging_count,
+                            remaining_notes,
+                            single_pool,
+                            dest_pool,
+                        )?;
+                        let merging_value: u64 =
+                            fam.iter().map(|n| u64::from(n.note().value())).sum();
+                        let fee = StandardFeeRule::Zip317
+                            .fee_required(
+                                &net,
+                                BlockHeight::from(target_height),
+                                std::iter::empty(),
+                                out_sizes.iter().copied(),
+                                sapling_spends,
+                                sapling_out,
+                                orchard_act,
+                                ironwood_act,
+                            )
+                            .map_err(|e| {
+                                RpcError::wallet(format!("fee computation failed: {e}"))
+                            })?;
+                        let input_total = Zatoshis::from_u64(merging_value)
+                            .map_err(|e| RpcError::misc(format!("merge input total: {e}")))?;
+                        let payment_amount = (input_total - fee)
+                            .filter(|a| *a > Zatoshis::ZERO)
+                            .ok_or_else(|| {
+                                RpcError::insufficient_funds(format!(
+                                    "Insufficient funds: {} zatoshis selected, {} required \
+                                     (including fee)",
+                                    u64::from(input_total),
+                                    u64::from(fee),
+                                ))
+                            })?;
+                        Ok((fam, fee, payment_amount))
                     };
+                    let (fam, fee, payment_amount) =
+                        first_merge_family_that_pays(families, select_family)?;
                     let merging_count = fam.len() as u64;
+                    let remaining_notes = eligible_count.saturating_sub(merging_count);
                     let merging_value: u64 = fam.iter().map(|n| u64::from(n.note().value())).sum();
-                    let fee = StandardFeeRule::Zip317
-                        .fee_required(
-                            &net,
-                            BlockHeight::from(target_height),
-                            std::iter::empty(),
-                            out_sizes,
-                            sapling_spends,
-                            sapling_out,
-                            orchard_act,
-                            ironwood_act,
-                        )
-                        .map_err(|e| RpcError::wallet(format!("fee computation failed: {e}")))?;
-                    let input_total = Zatoshis::from_u64(merging_value)
-                        .map_err(|e| RpcError::misc(format!("merge input total: {e}")))?;
-                    let payment_amount = (input_total - fee)
-                        .filter(|a| *a > Zatoshis::ZERO)
-                        .ok_or_else(|| {
-                            RpcError::insufficient_funds(format!(
-                                "Insufficient funds: {} zatoshis selected, {} required \
-                                 (including fee)",
-                                u64::from(input_total),
-                                u64::from(fee),
-                            ))
-                        })?;
                     let payment = zip321::Payment::new(
                         to_address.clone(),
                         Some(payment_amount),
@@ -7601,7 +7862,10 @@ impl WalletActor {
                         false,
                         ironwood_active,
                     )
-                    .map_err(|e| RpcError::wallet(format!("merge proposal invalid: {e}")))?;
+                    .map_err(classify_proposal_err)?;
+                    proposal
+                        .validate_for_proposed_target(&net)
+                        .map_err(classify_proposal_err)?;
                     if privacy == SendPrivacy::FullPrivacy {
                         enforce_full_privacy(&proposal)?;
                     }
@@ -7625,7 +7889,7 @@ impl WalletActor {
                         merging_shielded_value: merging_value,
                         remaining_utxos: 0,
                         remaining_transparent_value: 0,
-                        remaining_notes: eligible_count.saturating_sub(merging_count),
+                        remaining_notes,
                         remaining_shielded_value: eligible_value.saturating_sub(merging_value),
                     })
                 }
@@ -7663,7 +7927,7 @@ impl WalletActor {
                         &proposal,
                         None,
                     )
-                    .map_err(classify_merge_execute_err)?;
+                    .map_err(classify_wallet_err)?;
                     if txids.len() > 1 {
                         return Err(RpcError::wallet(
                             "multi-transaction proposals are not supported",
@@ -7691,7 +7955,7 @@ impl WalletActor {
                         &proposal,
                         None,
                     )
-                    .map_err(classify_merge_execute_err)?;
+                    .map_err(classify_wallet_err)?;
                     if txids.len() > 1 {
                         return Err(RpcError::wallet(
                             "multi-transaction proposals are not supported",
@@ -7708,6 +7972,7 @@ impl WalletActor {
                 to,
                 amount,
                 fee,
+                target_height: planned_target,
             } => {
                 let account_id = self.require_account(None)?;
                 let prover = self.require_prover()?.clone();
@@ -7719,6 +7984,7 @@ impl WalletActor {
                     .ok_or_else(|| {
                         RpcError::wallet("wallet has no chain tip yet; cannot build a transaction")
                     })?;
+                check_merge_plan_branch(&net, planned_target, target_height)?;
                 let recipients = [(to, amount)];
                 tokio::task::block_in_place(move || -> Result<_, RpcError> {
                     build_signed_transparent_tx(
@@ -8574,19 +8840,6 @@ fn log_send_latency(
     }
 }
 
-/// Map a PCZT create/extract error to an `RpcError`, surfacing insufficient-funds conditions as
-/// `-6` like [`classify_err`] does for the fused path (so `enrich_insufficient_funds` can add
-/// the pending-balance hint). PCZT errors are a different generic instantiation of the same
-/// librustzcash `Error`, so classify by message rather than re-matching variants.
-fn classify_pczt_err<E: std::fmt::Display>(e: E) -> RpcError {
-    let s = e.to_string();
-    if s.to_lowercase().contains("insufficient") {
-        RpcError::insufficient_funds(s)
-    } else {
-        RpcError::wallet(s)
-    }
-}
-
 /// The `FullPrivacy` single-pool rule, factored out for unit testing: a step violates it if it
 /// has any transparent component, or if it touches **more than one** shielded pool (a turnstile
 /// crossing, which reveals the crossed amount on-chain via `valueBalance`).
@@ -8882,11 +9135,46 @@ fn send_catchup_exceeded(tip: u32, scanned: Option<u32>, limit: u32) -> Option<u
     (lag > limit).then_some(lag)
 }
 
-/// Classify a librustzcash spend/proposal error into a Bitcoin-Core RPC code. Insufficient
-/// funds maps to -6; everything else to the generic wallet error -4. Client-facing messages
-/// use `Display` (not `Debug`) so internal note/proposal structure isn't leaked.
-fn classify_err(e: ProposalError) -> RpcError {
+/// Client-facing message for ZIP 219's NU8 closure of deposits into the Sapling pool.
+const ZIP219_SAPLING_DEPOSIT_MSG: &str = "Cannot move value into the Sapling pool once NU8 is \
+     active: ZIP 219 closes Sapling deposits (only Sapling-to-Sapling spends are permitted).";
+
+/// Classify a standalone `zcash_client_backend::proposal::ProposalError` (e.g. from
+/// `Proposal::single_step` or `Proposal::validate_for_proposed_target` on hand-built merge
+/// proposals) into an RPC error.
+fn classify_proposal_err(e: zcash_client_backend::proposal::ProposalError) -> RpcError {
+    use zcash_client_backend::proposal::ProposalError as PE;
+    match e {
+        PE::SaplingOutputWithExternalInput => {
+            RpcError::invalid_parameter(ZIP219_SAPLING_DEPOSIT_MSG)
+        }
+        PE::ShieldedBudget(reason) => RpcError::invalid_parameter(format!(
+            "This transaction would not fit in a block under ZIP 218's shielded budget \
+             ({reason}), so no node would mine it. This is a consensus rule, not a \
+             setting. Send to fewer recipients, or consolidate first with \
+             z_mergetoaddress, which sizes each round to fit."
+        )),
+        other => RpcError::wallet(format!("merge proposal invalid: {other}")),
+    }
+}
+
+/// Classify a librustzcash wallet error across any `SelectionError` / `FeeError` instantiation
+/// (`propose_transfer`, `create_proposed_transactions`, `create_pczt_from_proposal`,
+/// `propose_shielding_coinbase`, `propose_send_max_transfer`).
+fn classify_wallet_err<D, C, S, F, Ch, N>(
+    e: zcash_client_backend::data_api::error::Error<D, C, S, F, Ch, N>,
+) -> RpcError
+where
+    D: std::fmt::Display,
+    C: std::fmt::Display,
+    S: std::fmt::Display,
+    F: std::fmt::Display,
+    Ch: std::fmt::Display,
+    N: std::fmt::Display,
+{
     use zcash_client_backend::data_api::error::{AcceptanceError, Error};
+    use zcash_client_backend::proposal::ProposalError as PE;
+    use zcash_primitives::transaction::builder;
     match &e {
         Error::InsufficientFunds {
             available,
@@ -8901,11 +9189,20 @@ fn classify_err(e: ProposalError) -> RpcError {
             required: Some(u64::from(*required)),
             ..Default::default()
         })),
+        // ZIP 219 (NU8): Sapling deposits are closed permanently - never suggest retrying.
+        Error::Proposal(PE::SaplingOutputWithExternalInput)
+        | Error::Acceptance(AcceptanceError::SaplingFunding)
+        | Error::Builder(builder::Error::SaplingDeposit) => {
+            RpcError::invalid_parameter(ZIP219_SAPLING_DEPOSIT_MSG)
+        }
+        Error::Proposal(PE::UnsupportedAddressExpiry(_)) => RpcError::invalid_parameter(
+            "Unified addresses with expiry metadata are not yet supported by zecd.",
+        ),
         // ZIP 218's block budget, which the wallet layer checks on every proposal it builds
         // (with the builder's padding) before any input is locked. zecd's own
         // `enforce_zip218_budget` says the same thing for proposals it hand-builds; this is the
         // refusal a `propose_*` call returns before zecd ever sees the proposal.
-        Error::Proposal(zcash_client_backend::proposal::ProposalError::ShieldedBudget(reason))
+        Error::Proposal(PE::ShieldedBudget(reason))
         | Error::Acceptance(AcceptanceError::ShieldedBudget(reason)) => {
             RpcError::invalid_parameter(format!(
                 "This transaction would not fit in a block under ZIP 218's shielded budget \
@@ -8931,6 +9228,102 @@ fn classify_err(e: ProposalError) -> RpcError {
             }
         }
     }
+}
+
+/// Classify a `propose_transfer` / `create_proposed_transactions` error on the greedy-selector
+/// send path: concrete over [`ProposalError`] so `propose_transfer` infers its commitment-tree
+/// error type.
+fn classify_err(e: ProposalError) -> RpcError {
+    classify_greedy_err(e)
+}
+
+/// Generic greedy-selector classifier (also handles `propose_send_max_transfer`, whose
+/// commitment-tree error type is `Infallible`).
+fn classify_greedy_err<D, C, F, Ch, N>(
+    e: zcash_client_backend::data_api::error::Error<
+        D,
+        C,
+        zcash_client_backend::data_api::wallet::input_selection::GreedyInputSelectorError,
+        F,
+        Ch,
+        N,
+    >,
+) -> RpcError
+where
+    D: std::fmt::Display,
+    C: std::fmt::Display,
+    F: std::fmt::Display,
+    Ch: std::fmt::Display,
+    N: std::fmt::Display,
+{
+    use zcash_client_backend::data_api::error::Error;
+    use zcash_client_backend::data_api::wallet::input_selection::GreedyInputSelectorError;
+    if matches!(
+        e,
+        Error::NoteSelection(GreedyInputSelectorError::PqTransparentPaymentRequired)
+    ) {
+        // The library raises this for any address with a PQ transparent receiver and no usable
+        // shielded receiver, including one that also has a legacy transparent receiver.
+        return RpcError::invalid_parameter(
+            "Cannot pay this unified address. From NU8, a unified address with a post-quantum \
+             transparent receiver and no usable Orchard or Sapling receiver must be paid through \
+             the post-quantum transparent receiver, even if it also has a legacy transparent \
+             receiver. zecd does not yet support post-quantum transparent outputs.",
+        );
+    }
+    classify_wallet_err(e)
+}
+
+/// When a send hits `-6 InsufficientFunds` after NU8 activates, append a ZIP 219 explanation
+/// where relevant:
+/// - Paying a Sapling-only recipient: Sapling deposits are closed, so only existing Sapling notes
+///   can fund it (Orchard/Ironwood/transparent balances cannot).
+/// - Paying any other recipient from a wallet holding spendable funds in *both* Sapling and
+///   Orchard/Ironwood: NU8 forbids combining Sapling inputs with Orchard/Ironwood inputs in one
+///   transaction, so a payment larger than either family alone fails even when `getbalance` is
+///   sufficient.
+fn append_zip219_sapling_hint(
+    db: &WriteDb,
+    net: &ZNetwork,
+    policy: ConfirmationsPolicy,
+    pays_sapling: bool,
+    mut err: RpcError,
+) -> RpcError {
+    if err.code != codes::RPC_WALLET_INSUFFICIENT_FUNDS {
+        return err;
+    }
+    let Ok(Some(summary)) = db.get_wallet_summary(policy) else {
+        return err;
+    };
+    let target_height = BlockHeight::from_u32(u32::from(summary.chain_tip_height()) + 1);
+    if !net.is_nu_active(NetworkUpgrade::Nu8, target_height) {
+        return err;
+    }
+    if pays_sapling {
+        err.message = format!(
+            "{}; under NU8 (ZIP 219), Sapling deposits are closed - only existing Sapling notes \
+             can fund a Sapling-only recipient (Orchard/Ironwood/transparent funds cannot)",
+            err.message
+        );
+        return err;
+    }
+    let (mut sapling_spendable, mut orchard_family_spendable) = (0u64, 0u64);
+    for bal in summary.account_balances().values() {
+        sapling_spendable =
+            sapling_spendable.saturating_add(bal.sapling_balance().spendable_value().into_u64());
+        orchard_family_spendable = orchard_family_spendable
+            .saturating_add(bal.orchard_balance().spendable_value().into_u64())
+            .saturating_add(bal.ironwood_balance().spendable_value().into_u64());
+    }
+    if sapling_spendable > 0 && orchard_family_spendable > 0 {
+        err.message = format!(
+            "{}; under NU8 (ZIP 219), a single transaction cannot combine Sapling notes ({} \
+             zatoshis spendable) with Orchard/Ironwood notes ({} zatoshis spendable) - send from \
+             one pool family at a time or consolidate Sapling into Ironwood with z_mergetoaddress",
+            err.message, sapling_spendable, orchard_family_spendable
+        );
+    }
+    err
 }
 
 /// Append the wallet's pending balance to an insufficient-funds (`-6`) error, so the common
@@ -9177,7 +9570,10 @@ mod tests {
         let u = upstream_not_upgraded(&active, None).expect("active is in force");
         let why = upstream_refusal_message(u);
         assert!(why.contains("NU7") && why.contains("4465026"), "{why}");
-        assert!(why.contains("zebra 7.0.0"), "names the node fix: {why}");
+        assert!(
+            why.contains("Upgrade the node") && why.contains("re-sync past the activation height"),
+            "names the node fix: {why}"
+        );
 
         for kind in [
             UnsupportedKind::UnknownBranch,
@@ -9384,21 +9780,25 @@ mod tests {
     // ZIP-317 standard parameters (mirrors `zip317::FeeRule::standard`), so the selection tests
     // exercise the exact fee the builder will compute.
     const MARGINAL: u64 = 5_000;
-    const GRACE: usize = 2;
     // A standard P2PKH transparent TxOut: 8 (value) + 1 (script-len) + 25 (scriptPubKey).
     const P2PKH_OUT: usize = 8 + 1 + 25;
+    // A testnet height under NU7 (pre-NU8, where P2PKH input divisor is 150 B).
+    const PRE_NU8_TESTNET: u32 = 4_700_000;
+    // A testnet height at/past NU8 (where P2PKH inputs are 152 B / 160 B per action).
+    const NU8_TESTNET: u32 = 4_726_000;
 
     #[test]
     fn transparent_selection_keeps_change_when_above_zero() {
+        use crate::network::ZNetwork;
+        use zcash_protocol::consensus::BlockHeight;
         // 1 ZEC UTXO, pay 0.5 ZEC to one P2PKH recipient. Fee for 1-in/2-out = marginal * max(2,2).
         let (n, change, fee, has_change) = select_transparent_inputs(
+            &ZNetwork::Test,
+            BlockHeight::from_u32(PRE_NU8_TESTNET),
             &[100_000_000],
             50_000_000,
             P2PKH_OUT,
             P2PKH_OUT,
-            P2PKH_OUT,
-            MARGINAL,
-            GRACE,
         )
         .unwrap();
         assert_eq!(n, 1);
@@ -9411,16 +9811,17 @@ mod tests {
 
     #[test]
     fn transparent_selection_exact_cover_emits_no_change() {
+        use crate::network::ZNetwork;
+        use zcash_protocol::consensus::BlockHeight;
         // Inputs cover recipient + the no-change fee exactly -> no change output.
         let total = 50_000_000 + MARGINAL * 2;
         let (n, change, fee, has_change) = select_transparent_inputs(
+            &ZNetwork::Test,
+            BlockHeight::from_u32(PRE_NU8_TESTNET),
             &[total],
             50_000_000,
             P2PKH_OUT,
             P2PKH_OUT,
-            P2PKH_OUT,
-            MARGINAL,
-            GRACE,
         )
         .unwrap();
         assert_eq!(n, 1);
@@ -9432,15 +9833,16 @@ mod tests {
 
     #[test]
     fn transparent_selection_accumulates_multiple_inputs() {
+        use crate::network::ZNetwork;
+        use zcash_protocol::consensus::BlockHeight;
         // No single UTXO covers the payment; two are pulled (largest first).
         let (n, change, fee, has_change) = select_transparent_inputs(
+            &ZNetwork::Test,
+            BlockHeight::from_u32(PRE_NU8_TESTNET),
             &[60_000_000, 60_000_000],
             100_000_000,
             P2PKH_OUT,
             P2PKH_OUT,
-            P2PKH_OUT,
-            MARGINAL,
-            GRACE,
         )
         .unwrap();
         assert_eq!(n, 2);
@@ -9453,16 +9855,17 @@ mod tests {
 
     #[test]
     fn transparent_selection_fee_scales_with_input_count() {
+        use crate::network::ZNetwork;
+        use zcash_protocol::consensus::BlockHeight;
         // Three inputs, one recipient + change -> 3-in/2-out -> max(3,2)=3 actions.
         let values = [40_000_000, 40_000_000, 40_000_000];
         let (n, change, fee, has_change) = select_transparent_inputs(
+            &ZNetwork::Test,
+            BlockHeight::from_u32(PRE_NU8_TESTNET),
             &values,
             100_000_000,
             P2PKH_OUT,
             P2PKH_OUT,
-            P2PKH_OUT,
-            MARGINAL,
-            GRACE,
         )
         .unwrap();
         assert_eq!(n, 3);
@@ -9473,15 +9876,16 @@ mod tests {
 
     #[test]
     fn transparent_selection_fee_scales_with_output_count() {
+        use crate::network::ZNetwork;
+        use zcash_protocol::consensus::BlockHeight;
         // One large input, two recipients + change -> 1-in/3-out -> max(grace, max(1,3)) = 3 actions.
         let (n, change, fee, has_change) = select_transparent_inputs(
+            &ZNetwork::Test,
+            BlockHeight::from_u32(PRE_NU8_TESTNET),
             &[100_000_000],
             40_000_000,    // two recipients summing to 0.4 ZEC...
             2 * P2PKH_OUT, // ...priced as two P2PKH outputs
             P2PKH_OUT,
-            P2PKH_OUT,
-            MARGINAL,
-            GRACE,
         )
         .unwrap();
         assert_eq!(n, 1);
@@ -9492,23 +9896,124 @@ mod tests {
 
     #[test]
     fn transparent_selection_prices_p2sh_outputs_smaller() {
+        use crate::network::ZNetwork;
+        use zcash_protocol::consensus::BlockHeight;
         // 17 P2SH recipient outputs (32 bytes each) total 544 bytes -> ceil(544/34) = 16 output
         // actions, one fewer than the 17 a naive per-output count would charge. This is exactly how
         // the builder's ZIP-317 fee rule sizes them; a count-based formula would mis-fee here.
         const P2SH_OUT: usize = 8 + 1 + 23;
         let recip_out_size = 17 * P2SH_OUT; // 544 bytes
         let (_n, _change, fee, _has_change) = select_transparent_inputs(
+            &ZNetwork::Test,
+            BlockHeight::from_u32(PRE_NU8_TESTNET),
             &[100_000_000],
             1_000_000,
             recip_out_size,
             P2PKH_OUT,
-            P2PKH_OUT,
-            MARGINAL,
-            GRACE,
         )
         .unwrap();
         // With change: total out = 544 + 34 = 578 -> ceil(578/34) = 17 actions; 1 input -> fee = 17m.
         assert_eq!(fee, MARGINAL * 17);
+    }
+
+    /// From NU8, each legacy P2PKH input carries v7's 2-byte `sighashInfo` (152 B) and ZIP 317
+    /// divides by 160 B per logical action instead of 150 B: 20 inputs price at
+    /// `ceil(20 * 152 / 160) = 19` actions (not 20), and 50 inputs at `ceil(50 * 152 / 160) = 48`
+    /// (not 50). Overpaying causes `Builder::build` to fail with `Error::ChangeRequired`.
+    #[test]
+    fn transparent_selection_and_merge_fee_match_nu8_zip317_divisor() {
+        use super::merge_transparent_fee;
+        use crate::network::ZNetwork;
+        use zcash_protocol::consensus::BlockHeight;
+
+        let pre = BlockHeight::from_u32(PRE_NU8_TESTNET);
+        let nu8 = BlockHeight::from_u32(NU8_TESTNET);
+
+        // 20 identical UTXOs of 100_000 zat each -> need all 20 to pay 1_900_000 + fee.
+        let twenty = vec![100_000u64; 20];
+        let (n_pre, _, fee_pre, _) = select_transparent_inputs(
+            &ZNetwork::Test,
+            pre,
+            &twenty,
+            1_850_000,
+            P2PKH_OUT,
+            P2PKH_OUT,
+        )
+        .unwrap();
+        let (n_nu8, _, fee_nu8, _) = select_transparent_inputs(
+            &ZNetwork::Test,
+            nu8,
+            &twenty,
+            1_850_000,
+            P2PKH_OUT,
+            P2PKH_OUT,
+        )
+        .unwrap();
+        assert_eq!(n_pre, 20);
+        assert_eq!(n_nu8, 20);
+        assert_eq!(fee_pre, MARGINAL * 20);
+        assert_eq!(fee_nu8, MARGINAL * 19);
+
+        // 50 inputs (default transparent_limit): 50 actions pre-NU8 vs 48 actions under NU8.
+        assert_eq!(
+            merge_transparent_fee(&ZNetwork::Test, pre, 50, P2PKH_OUT).unwrap(),
+            MARGINAL * 50
+        );
+        assert_eq!(
+            merge_transparent_fee(&ZNetwork::Test, nu8, 50, P2PKH_OUT).unwrap(),
+            MARGINAL * 48
+        );
+        // 16..=19 inputs with `for_legacy_spend_at` (152 B / 160 B): ceil(16*152/160)=16 (whereas
+        // omitting `for_legacy_spend_at` would compute ceil(16*150/160)=15 and underpay by 1!).
+        assert_eq!(
+            merge_transparent_fee(&ZNetwork::Test, nu8, 16, P2PKH_OUT).unwrap(),
+            MARGINAL * 16
+        );
+        assert_eq!(
+            merge_transparent_fee(&ZNetwork::Test, nu8, 20, P2PKH_OUT).unwrap(),
+            MARGINAL * 19
+        );
+    }
+
+    /// A t→t merge planned at the last NU7 target and executed at the first NU8 target carries a
+    /// fee priced for the wrong branch, so execution refuses it with the "send again" error that
+    /// `classify_wallet_err` gives the proposal-based merge shapes. A plan that stays within one
+    /// branch executes.
+    #[test]
+    fn merge_plan_refuses_execution_across_nu8() {
+        use super::{check_merge_plan_branch, merge_transparent_fee};
+        use crate::error::codes;
+        use crate::network::ZNetwork;
+        use zcash_client_backend::data_api::wallet::TargetHeight;
+        use zcash_protocol::consensus::BlockHeight;
+
+        let net = ZNetwork::Test;
+        let last_nu7 = TargetHeight::from(NU8_TESTNET - 1);
+        let first_nu8 = TargetHeight::from(NU8_TESTNET);
+        // The fee a 50-input plan carries differs across the boundary.
+        assert_ne!(
+            merge_transparent_fee(&net, BlockHeight::from(last_nu7), 50, P2PKH_OUT).unwrap(),
+            merge_transparent_fee(&net, BlockHeight::from(first_nu8), 50, P2PKH_OUT).unwrap(),
+        );
+
+        let err = check_merge_plan_branch(&net, last_nu7, first_nu8).unwrap_err();
+        assert_eq!(err.code, codes::RPC_WALLET_ERROR);
+        assert!(
+            err.message.ends_with(
+                "Nothing was sent; send again to build it against the current chain tip."
+            ),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("Nu7") && err.message.contains("Nu8"),
+            "{}",
+            err.message
+        );
+
+        check_merge_plan_branch(&net, last_nu7, last_nu7).unwrap();
+        check_merge_plan_branch(&net, TargetHeight::from(PRE_NU8_TESTNET), last_nu7).unwrap();
+        check_merge_plan_branch(&net, first_nu8, TargetHeight::from(NU8_TESTNET + 10)).unwrap();
     }
 
     #[test]
@@ -9552,22 +10057,156 @@ mod tests {
     #[test]
     fn merge_transparent_fee_matches_builder_arithmetic() {
         use super::merge_transparent_fee;
+        use crate::network::ZNetwork;
+        use zcash_protocol::consensus::BlockHeight;
+
+        let pre = BlockHeight::from_u32(PRE_NU8_TESTNET);
         // One input, one P2PKH output (34 bytes → 1 output action): the grace floor of 2
         // actions applies.
         assert_eq!(
-            merge_transparent_fee(1, P2PKH_OUT, P2PKH_OUT, MARGINAL, GRACE),
+            merge_transparent_fee(&ZNetwork::Test, pre, 1, P2PKH_OUT).unwrap(),
             MARGINAL * 2
         );
-        // 50 inputs dominate the single output: 50 actions.
+        // 50 inputs dominate the single output pre-NU8: 50 actions.
         assert_eq!(
-            merge_transparent_fee(50, P2PKH_OUT, P2PKH_OUT, MARGINAL, GRACE),
+            merge_transparent_fee(&ZNetwork::Test, pre, 50, P2PKH_OUT).unwrap(),
             MARGINAL * 50
         );
         // A P2SH output (32 bytes) still prices as one output action.
         assert_eq!(
-            merge_transparent_fee(3, 8 + 1 + 23, P2PKH_OUT, MARGINAL, GRACE),
+            merge_transparent_fee(&ZNetwork::Test, pre, 3, 8 + 1 + 23).unwrap(),
             MARGINAL * 3
         );
+    }
+
+    #[test]
+    fn nu8_zip219_and_pq_errors_classify_as_invalid_parameter() {
+        use super::{classify_err, classify_proposal_err, ProposalError};
+        use crate::error::codes;
+        use zcash_client_backend::data_api::error::{AcceptanceError, Error};
+        use zcash_client_backend::data_api::wallet::input_selection::GreedyInputSelectorError;
+        use zcash_client_backend::proposal::ProposalError as PE;
+        use zcash_primitives::transaction::builder;
+
+        let e1 = classify_err(ProposalError::Proposal(PE::SaplingOutputWithExternalInput));
+        assert_eq!(e1.code, codes::RPC_INVALID_PARAMETER);
+        assert!(e1.message.contains("ZIP 219"), "{}", e1.message);
+        assert!(!e1.message.contains("send again"), "{}", e1.message);
+
+        let e2 = classify_err(ProposalError::Acceptance(AcceptanceError::SaplingFunding));
+        assert_eq!(e2.code, codes::RPC_INVALID_PARAMETER);
+        assert!(e2.message.contains("ZIP 219"), "{}", e2.message);
+        assert!(
+            !e2.message.contains("send again"),
+            "permanent ZIP 219 rejection must never suggest retrying: {}",
+            e2.message
+        );
+
+        let e3 = classify_err(ProposalError::Builder(builder::Error::SaplingDeposit));
+        assert_eq!(e3.code, codes::RPC_INVALID_PARAMETER);
+        assert!(e3.message.contains("ZIP 219"), "{}", e3.message);
+
+        let e4 = classify_err(Error::NoteSelection(
+            GreedyInputSelectorError::PqTransparentPaymentRequired,
+        ));
+        assert_eq!(e4.code, codes::RPC_INVALID_PARAMETER);
+        assert!(
+            e4.message.to_lowercase().contains("pq")
+                || e4.message.to_lowercase().contains("post-quantum"),
+            "{}",
+            e4.message
+        );
+        // The library also raises this for a UA that carries a legacy transparent receiver, so
+        // the message must not claim the address is PQ-only.
+        assert!(!e4.message.contains("-only"), "{}", e4.message);
+        assert!(
+            e4.message.contains("legacy transparent receiver"),
+            "{}",
+            e4.message
+        );
+
+        let e5 = classify_proposal_err(PE::SaplingOutputWithExternalInput);
+        assert_eq!(e5.code, codes::RPC_INVALID_PARAMETER);
+        assert!(e5.message.contains("ZIP 219"), "{}", e5.message);
+    }
+
+    /// Spend a synthetic input from the last NU7 block in the first NU8 block.
+    #[test]
+    fn transparent_send_from_last_nu7_tip_signs_for_nu8() {
+        use super::{build_signed_transparent_tx, WalletTransparentOutput};
+        use crate::network::ZNetwork;
+        use zcash_client_backend::data_api::chain::ChainState;
+        use zcash_client_backend::data_api::WalletCommitmentTrees;
+        use zcash_client_backend::data_api::{AccountBirthday, WalletRead, WalletWrite};
+        use zcash_primitives::block::BlockHash;
+        use zcash_primitives::transaction::{Transaction, TxVersion};
+        use zcash_proofs::prover::LocalTxProver;
+        use zcash_protocol::consensus::{BlockHeight, BranchId};
+        use zcash_protocol::value::Zatoshis;
+        use zcash_transparent::bundle::{OutPoint, TxOut};
+
+        let net = ZNetwork::Main;
+        let tip = BlockHeight::from_u32(3_684_999);
+        let dir = tempfile::tempdir().unwrap();
+        let mut db =
+            crate::wallet::open::init_dbs_with_gap_limit(net, dir.path(), Some(10)).unwrap();
+        let birthday =
+            AccountBirthday::from_parts(ChainState::empty(tip - 2, BlockHash([0; 32])), None);
+        let (account, usk) = db
+            .create_account(
+                "primary",
+                &secrecy::SecretVec::new(vec![7; 32]),
+                &birthday,
+                None,
+            )
+            .unwrap();
+        db.update_chain_tip(tip).unwrap();
+        // ZIP 218 needs a checkpoint one block behind the tip.
+        db.with_sapling_tree_mut(|tree| tree.checkpoint(tip - 1))
+            .unwrap();
+        let addr = *db
+            .get_transparent_receivers(account, false, false)
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap();
+        let input = WalletTransparentOutput::from_parts(
+            OutPoint::new([9; 32], 0),
+            TxOut::new(Zatoshis::const_from_u64(50_000), addr.script().into()),
+            Some(tip),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        db.put_received_transparent_utxo(&input).unwrap();
+        let (target, _) = db
+            .get_target_and_anchor_heights(std::num::NonZeroU32::MIN)
+            .unwrap()
+            .expect("wallet has a checkpoint");
+        assert_eq!(u32::from(target), 3_685_000);
+        let (txid, raw) = build_signed_transparent_tx(
+            &mut db,
+            net,
+            target,
+            &usk,
+            account,
+            &[input],
+            &[(addr, Zatoshis::const_from_u64(40_000))],
+            None,
+            Zatoshis::const_from_u64(10_000),
+            &LocalTxProver::bundled(),
+            false,
+        )
+        .unwrap();
+        // Common chooses v5 for transparent-only sends under NU8. The serialized
+        // transaction carries its own branch ID even if the reader supplies NU7.
+        let tx = Transaction::read(&raw[..], BranchId::Nu7).unwrap();
+        assert_eq!(tx.version(), TxVersion::V5);
+        assert_eq!(u32::from(tx.consensus_branch_id()), 0x42e1_3092);
+        assert_eq!(tx.txid(), txid);
+        let signature = tx.transparent_bundle().unwrap().vin[0].script_sig();
+        assert_ne!(signature, &zcash_transparent::address::Script::default());
     }
 
     /// ZIP 218's expiry rule, which every zecd send relies on the builder to apply (no send path
@@ -9666,10 +10305,10 @@ mod tests {
                 UnifiedAddressRequest::unsafe_custom(Require, Require, Omit),
             )
             .unwrap();
-        let orchard_dest = Address::Unified(
-            UnifiedAddress::from_receivers(ua.orchard().cloned(), None, None).unwrap(),
-        );
-        let sapling_dest = Address::Sapling(ua.sapling().cloned().unwrap());
+        let orchard_dest = Address::Unified(Box::new(
+            UnifiedAddress::from_receivers(ua.orchard().cloned(), None, None, None, None).unwrap(),
+        ));
+        let sapling_dest = Address::Sapling(Box::new(ua.sapling().cloned().unwrap()));
 
         assert_eq!(
             merge_shielded_destination_pool(&orchard_dest, true).unwrap(),
@@ -9686,7 +10325,7 @@ mod tests {
         );
         // A dual UA resolves to the Orchard-family side (delivery precedence).
         assert_eq!(
-            merge_shielded_destination_pool(&Address::Unified(ua), true).unwrap(),
+            merge_shielded_destination_pool(&Address::Unified(Box::new(ua)), true).unwrap(),
             PoolType::IRONWOOD
         );
     }
@@ -9717,7 +10356,7 @@ mod tests {
             )
             .unwrap()
             .0;
-        let shielded = Address::Unified(shielded).to_zcash_address(&net);
+        let shielded = Address::Unified(Box::new(shielded)).to_zcash_address(&net);
         let pay = |a: &zcash_address::ZcashAddress| {
             Payment::without_memo(a.clone(), Zatoshis::const_from_u64(10_000_000))
         };
@@ -9799,27 +10438,23 @@ mod tests {
 
     #[test]
     fn transparent_selection_insufficient_funds_returns_none() {
+        use crate::network::ZNetwork;
+        use zcash_protocol::consensus::BlockHeight;
+        let pre = BlockHeight::from_u32(PRE_NU8_TESTNET);
         // Total is below recipient + minimum fee, even after exhausting every UTXO.
         assert!(select_transparent_inputs(
+            &ZNetwork::Test,
+            pre,
             &[10_000_000],
             50_000_000,
             P2PKH_OUT,
             P2PKH_OUT,
-            P2PKH_OUT,
-            MARGINAL,
-            GRACE
         )
         .is_none());
-        assert!(select_transparent_inputs(
-            &[],
-            1,
-            P2PKH_OUT,
-            P2PKH_OUT,
-            P2PKH_OUT,
-            MARGINAL,
-            GRACE
-        )
-        .is_none());
+        assert!(
+            select_transparent_inputs(&ZNetwork::Test, pre, &[], 1, P2PKH_OUT, P2PKH_OUT,)
+                .is_none()
+        );
     }
 
     /// A post-connection failure (tip refresh against a reachable-but-degraded upstream, a sync
@@ -10028,11 +10663,11 @@ mod tests {
         let (ua, _) = ufvk.find_address(DiversifierIndex::new(), both).unwrap();
 
         // Three recipient shapes built from that one address's receivers.
-        let sapling_only = Address::Sapling(ua.sapling().cloned().unwrap());
-        let orchard_only = Address::Unified(
-            UnifiedAddress::from_receivers(ua.orchard().cloned(), None, None).unwrap(),
-        );
-        let dual = Address::Unified(ua.clone());
+        let sapling_only = Address::Sapling(Box::new(ua.sapling().cloned().unwrap()));
+        let orchard_only = Address::Unified(Box::new(
+            UnifiedAddress::from_receivers(ua.orchard().cloned(), None, None, None, None).unwrap(),
+        ));
+        let dual = Address::Unified(Box::new(ua.clone()));
 
         // A one-payment request paying `addr` 1 ZEC.
         let request_to = |addr: &Address| {
@@ -10732,5 +11367,214 @@ mod tests {
             "control chars leaked: {:?}",
             e.message
         );
+    }
+
+    #[test]
+    fn single_legacy_transparent_unwraps_p2pkh_ua_and_rejects_expiry_and_pq_only() {
+        use super::{codes, single_legacy_transparent};
+        use zcash_address::unified::PqScheme;
+        use zcash_keys::address::{Address, UnifiedAddress};
+        use zcash_protocol::consensus::BlockHeight;
+        use zcash_transparent::address::TransparentAddress;
+
+        let p2pkh = TransparentAddress::PublicKeyHash([0x33; 20]);
+        assert_eq!(
+            single_legacy_transparent(&Address::Transparent(p2pkh)).unwrap(),
+            Some(p2pkh)
+        );
+
+        // Transparent-only ZIP 316 R2 UA without expiry unwraps to the same legacy t-address.
+        let t_ua = UnifiedAddress::from_receivers(None, None, Some(p2pkh), None, None)
+            .expect("transparent-only UA");
+        assert_eq!(
+            single_legacy_transparent(&Address::Unified(Box::new(t_ua))).unwrap(),
+            Some(p2pkh)
+        );
+
+        // Transparent-only UA with expiry metadata must be refused (-8), never unwrapped.
+        let t_ua_exp = UnifiedAddress::from_receivers(
+            None,
+            None,
+            Some(p2pkh),
+            Some(BlockHeight::from_u32(500)),
+            None,
+        )
+        .expect("transparent-only UA with expiry");
+        let err = single_legacy_transparent(&Address::Unified(Box::new(t_ua_exp))).unwrap_err();
+        assert_eq!(err.code, codes::RPC_INVALID_PARAMETER);
+        assert!(err.message.contains("expiry"), "{err}");
+
+        // PQ-transparent-only UA must be refused (-8).
+        let pq_ua =
+            UnifiedAddress::from_pq_transparent_receiver(PqScheme::Bonsai, [0x44; 32], None, None);
+        let err = single_legacy_transparent(&Address::Unified(Box::new(pq_ua))).unwrap_err();
+        assert_eq!(err.code, codes::RPC_INVALID_PARAMETER);
+        assert!(err.message.contains("PQ transparent"), "{err}");
+    }
+
+    #[test]
+    fn guard_merge_no_progress_rejects_single_same_pool_with_remaining() {
+        use super::guard_merge_no_progress;
+        use zcash_protocol::{PoolType, ShieldedPool};
+
+        // Self-merge: 1 Sapling note -> own Sapling dest while Orchard notes remain: refuse.
+        assert!(guard_merge_no_progress(
+            true,
+            1,
+            2,
+            Some(ShieldedPool::Sapling),
+            PoolType::SAPLING
+        )
+        .is_err());
+        // Self-merge: 1 Ironwood note -> own Ironwood dest while Sapling notes remain: refuse.
+        assert!(guard_merge_no_progress(
+            true,
+            1,
+            1,
+            Some(ShieldedPool::Ironwood),
+            PoolType::IRONWOOD
+        )
+        .is_err());
+        // External sweep (dest_is_mine == false): removes the note from our wallet -> allow!
+        assert!(guard_merge_no_progress(
+            false,
+            1,
+            2,
+            Some(ShieldedPool::Sapling),
+            PoolType::SAPLING
+        )
+        .is_ok());
+        // Cross-pool self-merge (1 Sapling -> Ironwood with remaining) makes progress: allow.
+        assert!(guard_merge_no_progress(
+            true,
+            1,
+            1,
+            Some(ShieldedPool::Sapling),
+            PoolType::IRONWOOD
+        )
+        .is_ok());
+        // Consolidating 2 notes in the same pool makes progress: allow.
+        assert!(guard_merge_no_progress(
+            true,
+            2,
+            1,
+            Some(ShieldedPool::Ironwood),
+            PoolType::IRONWOOD
+        )
+        .is_ok());
+        // Final 1-note sweep (remaining == 0): allow.
+        assert!(guard_merge_no_progress(
+            true,
+            1,
+            0,
+            Some(ShieldedPool::Sapling),
+            PoolType::SAPLING
+        )
+        .is_ok());
+    }
+
+    /// A mixed-pool NU8 merge round tries Sapling first and falls back to the Orchard family
+    /// only for a non-Sapling destination. Any other round has no fixed family order.
+    #[test]
+    fn nu8_mixed_merge_tries_sapling_then_orchard_family() {
+        use super::{nu8_mixed_merge_families, MergeFamily};
+        use zcash_protocol::{PoolType, ShieldedPool};
+
+        let both = [MergeFamily::Sapling, MergeFamily::Orchard];
+        assert_eq!(
+            nu8_mixed_merge_families(true, PoolType::IRONWOOD, 3, 5),
+            &both
+        );
+        assert_eq!(
+            nu8_mixed_merge_families(true, PoolType::ORCHARD, 1, 1),
+            &both
+        );
+        assert_eq!(
+            nu8_mixed_merge_families(true, PoolType::Transparent, 2, 2),
+            &both
+        );
+        // ZIP 219: only Sapling inputs can fund a Sapling destination.
+        assert_eq!(
+            nu8_mixed_merge_families(true, PoolType::SAPLING, 3, 5),
+            &[MergeFamily::Sapling]
+        );
+        // One family only, or before NU8: no fixed order.
+        assert!(nu8_mixed_merge_families(true, PoolType::IRONWOOD, 0, 5).is_empty());
+        assert!(nu8_mixed_merge_families(true, PoolType::IRONWOOD, 3, 0).is_empty());
+        assert!(nu8_mixed_merge_families(false, PoolType::IRONWOOD, 3, 5).is_empty());
+
+        let pools = [
+            ShieldedPool::Sapling,
+            ShieldedPool::Orchard,
+            ShieldedPool::Ironwood,
+        ];
+        assert_eq!(
+            MergeFamily::Sapling.pools(&pools),
+            vec![ShieldedPool::Sapling]
+        );
+        assert_eq!(
+            MergeFamily::Orchard.pools(&pools),
+            vec![ShieldedPool::Orchard, ShieldedPool::Ironwood]
+        );
+    }
+
+    /// When the Sapling notes cannot pay their own merge fee (`-6`), the round merges the Orchard
+    /// family instead of failing. Only `-6` falls back, and a Sapling destination has nothing to
+    /// fall back to.
+    #[test]
+    fn merge_falls_back_to_orchard_family_when_sapling_cannot_pay_its_fee() {
+        use super::{first_merge_family_that_pays, nu8_mixed_merge_families, MergeFamily};
+        use crate::error::{codes, RpcError};
+        use zcash_protocol::PoolType;
+
+        // Sapling holds 6_000 zat; one Sapling note into Ironwood costs 20_000 zat.
+        let attempt = |family: MergeFamily| match family {
+            MergeFamily::Sapling => Err(RpcError::insufficient_funds(
+                "Insufficient funds: 6000 zatoshis selected, 20000 required (including fee)",
+            )),
+            MergeFamily::Orchard => Ok(family),
+        };
+
+        let mut tried = Vec::new();
+        let chosen = first_merge_family_that_pays(
+            nu8_mixed_merge_families(true, PoolType::IRONWOOD, 1, 2),
+            |family| {
+                tried.push(family);
+                attempt(family)
+            },
+        )
+        .unwrap();
+        assert_eq!(chosen, MergeFamily::Orchard);
+        assert_eq!(tried, [MergeFamily::Sapling, MergeFamily::Orchard]);
+
+        // A Sapling destination keeps the Sapling shortfall.
+        let err = first_merge_family_that_pays(
+            nu8_mixed_merge_families(true, PoolType::SAPLING, 1, 2),
+            attempt,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, codes::RPC_WALLET_INSUFFICIENT_FUNDS);
+
+        // A Sapling round that can pay is taken without trying the Orchard family.
+        let mut tried = Vec::new();
+        let chosen =
+            first_merge_family_that_pays(&[MergeFamily::Sapling, MergeFamily::Orchard], |family| {
+                tried.push(family);
+                Ok::<_, RpcError>(family)
+            })
+            .unwrap();
+        assert_eq!(chosen, MergeFamily::Sapling);
+        assert_eq!(tried, [MergeFamily::Sapling]);
+
+        // Any other Sapling error is final: falling back would hide a configuration error.
+        let mut tried = Vec::new();
+        let err =
+            first_merge_family_that_pays(&[MergeFamily::Sapling, MergeFamily::Orchard], |family| {
+                tried.push(family);
+                Err::<MergeFamily, _>(RpcError::invalid_parameter("[spend] max_tx_bytes"))
+            })
+            .unwrap_err();
+        assert_eq!(err.code, codes::RPC_INVALID_PARAMETER);
+        assert_eq!(tried, [MergeFamily::Sapling]);
     }
 }

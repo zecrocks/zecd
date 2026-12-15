@@ -82,6 +82,15 @@ pub struct RawTransaction {
     pub vin: Option<Value>,
     /// Transparent outputs, in zcashd's `TxToJSON` shape (untyped; see the struct doc).
     pub vout: Option<Value>,
+    /// Post-quantum transparent inputs for v7 transactions, when present (untyped).
+    pub pqvin: Option<Value>,
+    /// Post-quantum transparent outputs for v7 transactions, when present (untyped).
+    pub pqvout: Option<Value>,
+    /// v7 coinbase bundle metadata, when present (untyped).
+    pub coinbase: Option<Value>,
+    /// v7 value-pool deltas, when present (untyped).
+    #[serde(rename = "valuePoolDeltas")]
+    pub value_pool_deltas: Option<Value>,
 }
 
 impl Client<'_> {
@@ -259,5 +268,29 @@ mod tests {
         assert_eq!(tx.size, 193);
         assert_eq!(tx.height, Some(100));
         assert!(tx.vin.is_some());
+        assert!(tx.pqvin.is_none());
+        assert!(tx.pqvout.is_none());
+
+        // v7 verbose transaction retains pqvin, pqvout, coinbase, and valuePoolDeltas.
+        let v7 = serde_json::json!({
+            "txid": "ab".repeat(32),
+            "hex": "07",
+            "size": 512,
+            "version": 7,
+            "overwintered": true,
+            "locktime": 0,
+            "vin": [],
+            "vout": [],
+            "pqvin": [{"txid": "11".repeat(32), "vout": 0}],
+            "pqvout": [{"n": 0, "valueZat": 100_000}],
+            "coinbase": {"blockHeight": 4_726_000},
+            "valuePoolDeltas": [{"bundleType": 0, "valueZat": 0}],
+        });
+        let tx7: RawTransaction = serde_json::from_value(v7).unwrap();
+        assert_eq!(tx7.version, 7);
+        assert_eq!(tx7.pqvin.as_ref().unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(tx7.pqvout.as_ref().unwrap().as_array().unwrap().len(), 1);
+        assert!(tx7.coinbase.is_some());
+        assert!(tx7.value_pool_deltas.is_some());
     }
 }
