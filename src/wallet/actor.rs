@@ -9262,9 +9262,13 @@ where
         e,
         Error::NoteSelection(GreedyInputSelectorError::PqTransparentPaymentRequired)
     ) {
+        // The library raises this for any address with a PQ transparent receiver and no usable
+        // shielded receiver, including one that also has a legacy transparent receiver.
         return RpcError::invalid_parameter(
-            "Cannot pay a post-quantum-transparent-only unified address: PQ transparent outputs \
-             are not yet supported by zecd.",
+            "Cannot pay this unified address. From NU8, a unified address with a post-quantum \
+             transparent receiver and no usable Orchard or Sapling receiver must be paid through \
+             the post-quantum transparent receiver, even if it also has a legacy transparent \
+             receiver. zecd does not yet support post-quantum transparent outputs.",
         );
     }
     classify_wallet_err(e)
@@ -10109,6 +10113,14 @@ mod tests {
         assert!(
             e4.message.to_lowercase().contains("pq")
                 || e4.message.to_lowercase().contains("post-quantum"),
+            "{}",
+            e4.message
+        );
+        // The library also raises this for a UA that carries a legacy transparent receiver, so
+        // the message must not claim the address is PQ-only.
+        assert!(!e4.message.contains("-only"), "{}", e4.message);
+        assert!(
+            e4.message.contains("legacy transparent receiver"),
             "{}",
             e4.message
         );
