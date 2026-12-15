@@ -2394,6 +2394,68 @@ fn guard_merge_no_progress(
     Ok(())
 }
 
+/// One side of ZIP 219's split: from NU8, a transaction cannot spend Sapling notes together
+/// with Orchard or Ironwood notes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MergeFamily {
+    Sapling,
+    /// Orchard and Ironwood notes.
+    Orchard,
+}
+
+impl MergeFamily {
+    /// The pools of `pools` that this family spends from.
+    fn pools(self, pools: &[ShieldedPool]) -> Vec<ShieldedPool> {
+        pools
+            .iter()
+            .copied()
+            .filter(|p| (*p == ShieldedPool::Sapling) == (self == MergeFamily::Sapling))
+            .collect()
+    }
+}
+
+/// The families a shielded merge round tries, in order, when the wallet holds notes on both
+/// sides of ZIP 219's split after NU8. Returns an empty slice for any other round.
+///
+/// If the larger family won, a self-merge into an Orchard-family destination would re-select
+/// its own consolidated note every round and never drain Sapling. So the round tries Sapling
+/// first. If the Sapling notes cannot pay their own merge fee, the round falls back to the
+/// Orchard family instead of failing. A Sapling destination never falls back, because ZIP 219
+/// lets only Sapling inputs fund it.
+fn nu8_mixed_merge_families(
+    nu8_active: bool,
+    dest_pool: PoolType,
+    sapling_n: usize,
+    orchard_family_n: usize,
+) -> &'static [MergeFamily] {
+    if !nu8_active || sapling_n == 0 || orchard_family_n == 0 {
+        &[]
+    } else if dest_pool == PoolType::SAPLING {
+        &[MergeFamily::Sapling]
+    } else {
+        &[MergeFamily::Sapling, MergeFamily::Orchard]
+    }
+}
+
+/// Run `attempt` on each family in `families` and return the first result that is not an
+/// insufficient-funds (`-6`) error. The last family's result is returned whatever it is.
+/// `families` must not be empty.
+fn first_merge_family_that_pays<T>(
+    families: &[MergeFamily],
+    mut attempt: impl FnMut(MergeFamily) -> Result<T, RpcError>,
+) -> Result<T, RpcError> {
+    let (last, earlier) = families
+        .split_last()
+        .ok_or_else(|| RpcError::misc("no merge input family to try".to_string()))?;
+    for &family in earlier {
+        match attempt(family) {
+            Err(e) if e.code == codes::RPC_WALLET_INSUFFICIENT_FUNDS => {}
+            result => return result,
+        }
+    }
+    attempt(*last)
+}
+
 /// Extract a single legacy transparent receiver if `addr` is a bare transparent address or a
 /// transparent-only Unified Address (ZIP 316 R2 `tu...` with only a legacy P2PKH/P2SH receiver
 /// and no expiry metadata). Rejects PQ-transparent-only UAs and UAs with expiry metadata up front
@@ -7459,40 +7521,48 @@ impl WalletActor {
                     && fits_size_ceiling
                     && fits_zip218
                 {
-                    // Under `FullPrivacy` with notes in `dest_pool`, restrict strictly to that
-                    // single pool. Otherwise, under NU8 (ZIP 219), `propose_send_max_transfer`
-                    // cannot combine Sapling inputs with Orchard/Ironwood inputs, so it builds one
-                    // proposal per pool family and picks whichever delivers higher value. On a
-                    // mixed-pool self-merge into the wallet's own Orchard UA where Orchard-family
-                    // value exceeds Sapling value, that would re-select the single consolidated
-                    // Ironwood note on every subsequent round and burn fees forever without ever
-                    // draining Sapling. Name Sapling explicitly when both families hold notes so
-                    // Round 1 empties Sapling to 0 and Round 2 consolidates the Orchard family.
-                    let delegated_pools: Vec<ShieldedPool> = if let Some(dp) = full_privacy_pool {
-                        vec![dp]
-                    } else if nu8_active && sapling_n > 0 && orchard_family_n > 0 {
-                        vec![ShieldedPool::Sapling]
-                    } else {
-                        pools.clone()
-                    };
-
                     // No limit binds: delegate the whole proposal (selection, fee, pool
                     // routing, TEX rejection) to librustzcash's send-max primitive.
-                    let proposal = propose_send_max_transfer::<_, _, _, Infallible>(
-                        db,
-                        &net,
-                        account_id,
-                        &delegated_pools,
-                        &StandardFeeRule::Zip317,
-                        to_address.clone(),
-                        memo,
-                        MaxSpendMode::MaxSpendable,
-                        policy,
-                        &LockedInputPolicy::default(),
-                        // zecd does not lock inputs: the single-writer actor serializes sends.
-                        None,
-                    )
-                    .map_err(classify_greedy_err)?;
+                    let mut propose = |spend_pools: &[ShieldedPool]| {
+                        propose_send_max_transfer::<_, _, _, Infallible>(
+                            db,
+                            &net,
+                            account_id,
+                            spend_pools,
+                            &StandardFeeRule::Zip317,
+                            to_address.clone(),
+                            memo.clone(),
+                            MaxSpendMode::MaxSpendable,
+                            policy,
+                            &LockedInputPolicy::default(),
+                            // zecd does not lock inputs: the single-writer actor serializes
+                            // sends.
+                            None,
+                        )
+                        .map_err(classify_greedy_err)
+                    };
+                    // Under `FullPrivacy` with notes in `dest_pool`, restrict strictly to that
+                    // single pool. Otherwise, under NU8 (ZIP 219), `propose_send_max_transfer`
+                    // cannot combine Sapling inputs with Orchard/Ironwood inputs, so it builds
+                    // one proposal per pool family and picks whichever delivers higher value.
+                    // `nu8_mixed_merge_families` names the families explicitly instead, Sapling
+                    // first, so a self-merge drains Sapling before it consolidates the Orchard
+                    // family.
+                    let mixed_families = nu8_mixed_merge_families(
+                        nu8_active,
+                        dest_pool,
+                        sapling_n,
+                        orchard_family_n,
+                    );
+                    let proposal = if let Some(dp) = full_privacy_pool {
+                        propose(&[dp])?
+                    } else if mixed_families.is_empty() {
+                        propose(&pools)?
+                    } else {
+                        first_merge_family_that_pays(mixed_families, |family| {
+                            propose(&family.pools(&pools))
+                        })?
+                    };
                     // The input pools are only known now: enforce FullPrivacy's no-cross-pool
                     // rule (and the action-limit backstop) on the built proposal, as `do_send`
                     // does.
@@ -7554,166 +7624,194 @@ impl WalletActor {
                         Some(t) => vec![transparent_txout_size(&t)],
                         None => vec![],
                     };
-                    // A limit binds: manual truncated selection, one pool family per call (or the
+                    // A limit binds: manual truncated selection, one pool family per round (or the
                     // exact destination pool under `FullPrivacy` so Orchard V2 notes do not mix
                     // into an Ironwood merge). Under NU8 (ZIP 219), a Sapling destination may only
-                    // be funded from Sapling inputs, and for non-FullPrivacy mixed-pool merges we
-                    // drain Sapling first so self-merges into Orchard always terminate.
-                    let family_is_sapling = if let Some(dp) = full_privacy_pool {
-                        dp == ShieldedPool::Sapling
+                    // be funded from Sapling inputs, and a mixed-pool round tries the families in
+                    // `nu8_mixed_merge_families` order.
+                    let families: &[MergeFamily] = if let Some(dp) = full_privacy_pool {
+                        if dp == ShieldedPool::Sapling {
+                            &[MergeFamily::Sapling]
+                        } else {
+                            &[MergeFamily::Orchard]
+                        }
                     } else if nu8_active && dest_pool == PoolType::SAPLING {
                         if sapling_n == 0 {
                             return Err(RpcError::invalid_parameter(ZIP219_SAPLING_DEPOSIT_MSG));
                         }
-                        true
-                    } else if nu8_active && sapling_n > 0 && orchard_family_n > 0 {
-                        true
+                        &[MergeFamily::Sapling]
                     } else {
-                        sapling_n >= orchard_family_n
-                    };
-                    let cap = if family_is_sapling {
-                        limit.min(sapling_bytes_cap)
-                    } else if orchard_action_limit > 0 {
-                        limit.min(orchard_action_limit).min(family_bytes_cap)
-                    } else {
-                        limit.min(family_bytes_cap)
-                    };
-                    // An upper bound only: the loop below shrinks to the exact budget.
-                    let cap = match (zip218_applies, family_is_sapling) {
-                        (false, _) => cap,
-                        (true, true) => cap.min(tx_size::ZIP218_SAPLING_LIMIT),
-                        (true, false) => cap.min(tx_size::ZIP218_SHIELDED_BUDGET),
-                    };
-                    // A ceiling too small for even one note is a configuration error, not an
-                    // empty selection: truncating to zero would surface as "insufficient
-                    // funds" against a wallet that plainly has some.
-                    if cap == 0 {
-                        return Err(RpcError::invalid_parameter(format!(
-                            "[spend] max_tx_bytes = {max_tx_bytes} is too small to merge even \
-                             one note; raise it (0 disables the ceiling)"
-                        )));
-                    }
-                    let mut fam: Vec<_> = notes
-                        .into_vec(&RetainAllNotes)
-                        .into_iter()
-                        .filter(|n| {
-                            if let Some(dp) = full_privacy_pool {
-                                n.note().pool() == dp
-                            } else {
-                                let orchard_family = matches!(
-                                    n.note().pool(),
-                                    ShieldedPool::Orchard | ShieldedPool::Ironwood
-                                );
-                                family_is_sapling != orchard_family
-                            }
-                        })
-                        .collect();
-                    fam.sort_by_key(|n| u64::from(n.note().value()));
-                    fam.truncate(cap);
-
-                    // Shrink the selection until the **built** action count fits the cap, rather
-                    // than assuming it equals the note count.
-                    //
-                    // `cap` above bounds notes, and those are the same number only while the
-                    // selection is one bundle. Post-NU6.3 they are not: a selection of legacy
-                    // Orchard V2 notes paying an Ironwood destination puts the spends in one
-                    // bundle and the payment output in another, so the payment costs an action
-                    // of its own instead of sharing one with a spend. A selection clamped to
-                    // exactly `orchard_action_limit` then builds one action over it - and
-                    // `enforce_orchard_action_limit`, which counts per bundle, refuses the
-                    // proposal this code just made. That is a wedge, not a retry: every round
-                    // clamps to the same number and fails the same way, on a wallet whose whole
-                    // reason for merging is that it has too many notes.
-                    //
-                    // So the loop asks `merge_action_counts` - the same function the fee is
-                    // priced from, and the counts the builder is configured with - and drops the
-                    // largest note until it fits. Bounded by the selection length, and normally
-                    // zero iterations: it bites only on a mixed-pool wallet at the cap. From NU7
-                    // the same counts are held to ZIP 218's shielded budget, which a selection
-                    // clamped to exactly the budget overruns by its destination output.
-                    let (sapling_spends, sapling_out, orchard_act, ironwood_act) = loop {
-                        let sapling_spends = fam
-                            .iter()
-                            .filter(|n| n.note().pool() == ShieldedPool::Sapling)
-                            .count();
-                        let orchard_spends = fam
-                            .iter()
-                            .filter(|n| n.note().pool() == ShieldedPool::Orchard)
-                            .count();
-                        let ironwood_spends = fam
-                            .iter()
-                            .filter(|n| n.note().pool() == ShieldedPool::Ironwood)
-                            .count();
-                        let (sapling_out, orchard_act, ironwood_act) = merge_action_counts(
-                            &net,
-                            target_height,
+                        match nu8_mixed_merge_families(
+                            nu8_active,
                             dest_pool,
-                            sapling_spends,
-                            orchard_spends,
-                            ironwood_spends,
-                        )?;
-                        let within_action_limit = orchard_action_limit == 0
-                            || orchard_act + ironwood_act <= orchard_action_limit;
-                        let within_zip218 = !zip218_applies
-                            || tx_size::zip218_overflow(tx_size::TxShape {
-                                orchard_actions: orchard_act,
-                                ironwood_actions: ironwood_act,
-                                sapling_spends,
-                                sapling_outputs: sapling_out,
-                                ..Default::default()
-                            })
-                            .is_none();
-                        if within_action_limit && within_zip218 {
-                            break (sapling_spends, sapling_out, orchard_act, ironwood_act);
+                            sapling_n,
+                            orchard_family_n,
+                        ) {
+                            [] if sapling_n >= orchard_family_n => &[MergeFamily::Sapling],
+                            [] => &[MergeFamily::Orchard],
+                            mixed => mixed,
                         }
-                        // One note that still does not fit means the cap cannot express any
-                        // merge of this shape at all - a configuration answer, not a smaller
-                        // selection.
-                        if fam.len() <= 1 {
+                    };
+                    let all_notes = notes.into_vec(&RetainAllNotes);
+                    // Select one family's notes and price the merge. A selection that cannot pay
+                    // its own fee is `-6`, which sends `first_merge_family_that_pays` to the next
+                    // family.
+                    let select_family = |family: MergeFamily| {
+                        let family_is_sapling = family == MergeFamily::Sapling;
+                        let cap = if family_is_sapling {
+                            limit.min(sapling_bytes_cap)
+                        } else if orchard_action_limit > 0 {
+                            limit.min(orchard_action_limit).min(family_bytes_cap)
+                        } else {
+                            limit.min(family_bytes_cap)
+                        };
+                        // An upper bound only: the loop below shrinks to the exact budget.
+                        let cap = match (zip218_applies, family_is_sapling) {
+                            (false, _) => cap,
+                            (true, true) => cap.min(tx_size::ZIP218_SAPLING_LIMIT),
+                            (true, false) => cap.min(tx_size::ZIP218_SHIELDED_BUDGET),
+                        };
+                        // A ceiling too small for even one note is a configuration error, not an
+                        // empty selection: truncating to zero would surface as "insufficient
+                        // funds" against a wallet that plainly has some.
+                        if cap == 0 {
                             return Err(RpcError::invalid_parameter(format!(
-                                "[spend] orchard_action_limit = {orchard_action_limit} is too \
-                                 small to merge even one note into this destination, which \
-                                 needs {} actions; raise it (0 disables the cap)",
-                                orchard_act + ironwood_act
+                                "[spend] max_tx_bytes = {max_tx_bytes} is too small to merge even \
+                                 one note; raise it (0 disables the ceiling)"
                             )));
                         }
-                        fam.pop();
+                        let mut fam: Vec<_> = all_notes
+                            .iter()
+                            .filter(|n| {
+                                if let Some(dp) = full_privacy_pool {
+                                    n.note().pool() == dp
+                                } else {
+                                    let orchard_family = matches!(
+                                        n.note().pool(),
+                                        ShieldedPool::Orchard | ShieldedPool::Ironwood
+                                    );
+                                    family_is_sapling != orchard_family
+                                }
+                            })
+                            .cloned()
+                            .collect();
+                        fam.sort_by_key(|n| u64::from(n.note().value()));
+                        fam.truncate(cap);
+
+                        // Shrink the selection until the **built** action count fits the cap,
+                        // rather than assuming it equals the note count.
+                        //
+                        // `cap` above bounds notes, and those are the same number only while the
+                        // selection is one bundle. Post-NU6.3 they are not: a selection of legacy
+                        // Orchard V2 notes paying an Ironwood destination puts the spends in one
+                        // bundle and the payment output in another, so the payment costs an
+                        // action of its own instead of sharing one with a spend. A selection
+                        // clamped to exactly `orchard_action_limit` then builds one action over
+                        // it - and `enforce_orchard_action_limit`, which counts per bundle,
+                        // refuses the proposal this code just made. That is a wedge, not a retry:
+                        // every round clamps to the same number and fails the same way, on a
+                        // wallet whose whole reason for merging is that it has too many notes.
+                        //
+                        // So the loop asks `merge_action_counts` - the same function the fee is
+                        // priced from, and the counts the builder is configured with - and drops
+                        // the largest note until it fits. Bounded by the selection length, and
+                        // normally zero iterations: it bites only on a mixed-pool wallet at the
+                        // cap. From NU7 the same counts are held to ZIP 218's shielded budget,
+                        // which a selection clamped to exactly the budget overruns by its
+                        // destination output.
+                        let (sapling_spends, sapling_out, orchard_act, ironwood_act) = loop {
+                            let sapling_spends = fam
+                                .iter()
+                                .filter(|n| n.note().pool() == ShieldedPool::Sapling)
+                                .count();
+                            let orchard_spends = fam
+                                .iter()
+                                .filter(|n| n.note().pool() == ShieldedPool::Orchard)
+                                .count();
+                            let ironwood_spends = fam
+                                .iter()
+                                .filter(|n| n.note().pool() == ShieldedPool::Ironwood)
+                                .count();
+                            let (sapling_out, orchard_act, ironwood_act) = merge_action_counts(
+                                &net,
+                                target_height,
+                                dest_pool,
+                                sapling_spends,
+                                orchard_spends,
+                                ironwood_spends,
+                            )?;
+                            let within_action_limit = orchard_action_limit == 0
+                                || orchard_act + ironwood_act <= orchard_action_limit;
+                            let within_zip218 = !zip218_applies
+                                || tx_size::zip218_overflow(tx_size::TxShape {
+                                    orchard_actions: orchard_act,
+                                    ironwood_actions: ironwood_act,
+                                    sapling_spends,
+                                    sapling_outputs: sapling_out,
+                                    ..Default::default()
+                                })
+                                .is_none();
+                            if within_action_limit && within_zip218 {
+                                break (sapling_spends, sapling_out, orchard_act, ironwood_act);
+                            }
+                            // One note that still does not fit means the cap cannot express any
+                            // merge of this shape at all - a configuration answer, not a smaller
+                            // selection.
+                            if fam.len() <= 1 {
+                                return Err(RpcError::invalid_parameter(format!(
+                                    "[spend] orchard_action_limit = {orchard_action_limit} is too \
+                                     small to merge even one note into this destination, which \
+                                     needs {} actions; raise it (0 disables the cap)",
+                                    orchard_act + ironwood_act
+                                )));
+                            }
+                            fam.pop();
+                        };
+                        let merging_count = fam.len() as u64;
+                        let remaining_notes = eligible_count.saturating_sub(merging_count);
+                        let single_pool = fam.first().map(|n| n.note().pool());
+                        guard_merge_no_progress(
+                            dest_is_mine,
+                            merging_count,
+                            remaining_notes,
+                            single_pool,
+                            dest_pool,
+                        )?;
+                        let merging_value: u64 =
+                            fam.iter().map(|n| u64::from(n.note().value())).sum();
+                        let fee = StandardFeeRule::Zip317
+                            .fee_required(
+                                &net,
+                                BlockHeight::from(target_height),
+                                std::iter::empty(),
+                                out_sizes.iter().copied(),
+                                sapling_spends,
+                                sapling_out,
+                                orchard_act,
+                                ironwood_act,
+                            )
+                            .map_err(|e| {
+                                RpcError::wallet(format!("fee computation failed: {e}"))
+                            })?;
+                        let input_total = Zatoshis::from_u64(merging_value)
+                            .map_err(|e| RpcError::misc(format!("merge input total: {e}")))?;
+                        let payment_amount = (input_total - fee)
+                            .filter(|a| *a > Zatoshis::ZERO)
+                            .ok_or_else(|| {
+                                RpcError::insufficient_funds(format!(
+                                    "Insufficient funds: {} zatoshis selected, {} required \
+                                     (including fee)",
+                                    u64::from(input_total),
+                                    u64::from(fee),
+                                ))
+                            })?;
+                        Ok((fam, fee, payment_amount))
                     };
+                    let (fam, fee, payment_amount) =
+                        first_merge_family_that_pays(families, select_family)?;
                     let merging_count = fam.len() as u64;
                     let remaining_notes = eligible_count.saturating_sub(merging_count);
-                    let single_pool = fam.first().map(|n| n.note().pool());
-                    guard_merge_no_progress(
-                        dest_is_mine,
-                        merging_count,
-                        remaining_notes,
-                        single_pool,
-                        dest_pool,
-                    )?;
                     let merging_value: u64 = fam.iter().map(|n| u64::from(n.note().value())).sum();
-                    let fee = StandardFeeRule::Zip317
-                        .fee_required(
-                            &net,
-                            BlockHeight::from(target_height),
-                            std::iter::empty(),
-                            out_sizes,
-                            sapling_spends,
-                            sapling_out,
-                            orchard_act,
-                            ironwood_act,
-                        )
-                        .map_err(|e| RpcError::wallet(format!("fee computation failed: {e}")))?;
-                    let input_total = Zatoshis::from_u64(merging_value)
-                        .map_err(|e| RpcError::misc(format!("merge input total: {e}")))?;
-                    let payment_amount = (input_total - fee)
-                        .filter(|a| *a > Zatoshis::ZERO)
-                        .ok_or_else(|| {
-                            RpcError::insufficient_funds(format!(
-                                "Insufficient funds: {} zatoshis selected, {} required \
-                                 (including fee)",
-                                u64::from(input_total),
-                                u64::from(fee),
-                            ))
-                        })?;
                     let payment = zip321::Payment::new(
                         to_address.clone(),
                         Some(payment_amount),
@@ -11300,5 +11398,110 @@ mod tests {
             PoolType::SAPLING
         )
         .is_ok());
+    }
+
+    /// A mixed-pool NU8 merge round tries Sapling first and falls back to the Orchard family
+    /// only for a non-Sapling destination. Any other round has no fixed family order.
+    #[test]
+    fn nu8_mixed_merge_tries_sapling_then_orchard_family() {
+        use super::{nu8_mixed_merge_families, MergeFamily};
+        use zcash_protocol::{PoolType, ShieldedPool};
+
+        let both = [MergeFamily::Sapling, MergeFamily::Orchard];
+        assert_eq!(
+            nu8_mixed_merge_families(true, PoolType::IRONWOOD, 3, 5),
+            &both
+        );
+        assert_eq!(
+            nu8_mixed_merge_families(true, PoolType::ORCHARD, 1, 1),
+            &both
+        );
+        assert_eq!(
+            nu8_mixed_merge_families(true, PoolType::Transparent, 2, 2),
+            &both
+        );
+        // ZIP 219: only Sapling inputs can fund a Sapling destination.
+        assert_eq!(
+            nu8_mixed_merge_families(true, PoolType::SAPLING, 3, 5),
+            &[MergeFamily::Sapling]
+        );
+        // One family only, or before NU8: no fixed order.
+        assert!(nu8_mixed_merge_families(true, PoolType::IRONWOOD, 0, 5).is_empty());
+        assert!(nu8_mixed_merge_families(true, PoolType::IRONWOOD, 3, 0).is_empty());
+        assert!(nu8_mixed_merge_families(false, PoolType::IRONWOOD, 3, 5).is_empty());
+
+        let pools = [
+            ShieldedPool::Sapling,
+            ShieldedPool::Orchard,
+            ShieldedPool::Ironwood,
+        ];
+        assert_eq!(
+            MergeFamily::Sapling.pools(&pools),
+            vec![ShieldedPool::Sapling]
+        );
+        assert_eq!(
+            MergeFamily::Orchard.pools(&pools),
+            vec![ShieldedPool::Orchard, ShieldedPool::Ironwood]
+        );
+    }
+
+    /// When the Sapling notes cannot pay their own merge fee (`-6`), the round merges the Orchard
+    /// family instead of failing. Only `-6` falls back, and a Sapling destination has nothing to
+    /// fall back to.
+    #[test]
+    fn merge_falls_back_to_orchard_family_when_sapling_cannot_pay_its_fee() {
+        use super::{first_merge_family_that_pays, nu8_mixed_merge_families, MergeFamily};
+        use crate::error::{codes, RpcError};
+        use zcash_protocol::PoolType;
+
+        // Sapling holds 6_000 zat; one Sapling note into Ironwood costs 20_000 zat.
+        let attempt = |family: MergeFamily| match family {
+            MergeFamily::Sapling => Err(RpcError::insufficient_funds(
+                "Insufficient funds: 6000 zatoshis selected, 20000 required (including fee)",
+            )),
+            MergeFamily::Orchard => Ok(family),
+        };
+
+        let mut tried = Vec::new();
+        let chosen = first_merge_family_that_pays(
+            nu8_mixed_merge_families(true, PoolType::IRONWOOD, 1, 2),
+            |family| {
+                tried.push(family);
+                attempt(family)
+            },
+        )
+        .unwrap();
+        assert_eq!(chosen, MergeFamily::Orchard);
+        assert_eq!(tried, [MergeFamily::Sapling, MergeFamily::Orchard]);
+
+        // A Sapling destination keeps the Sapling shortfall.
+        let err = first_merge_family_that_pays(
+            nu8_mixed_merge_families(true, PoolType::SAPLING, 1, 2),
+            attempt,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, codes::RPC_WALLET_INSUFFICIENT_FUNDS);
+
+        // A Sapling round that can pay is taken without trying the Orchard family.
+        let mut tried = Vec::new();
+        let chosen =
+            first_merge_family_that_pays(&[MergeFamily::Sapling, MergeFamily::Orchard], |family| {
+                tried.push(family);
+                Ok::<_, RpcError>(family)
+            })
+            .unwrap();
+        assert_eq!(chosen, MergeFamily::Sapling);
+        assert_eq!(tried, [MergeFamily::Sapling]);
+
+        // Any other Sapling error is final: falling back would hide a configuration error.
+        let mut tried = Vec::new();
+        let err =
+            first_merge_family_that_pays(&[MergeFamily::Sapling, MergeFamily::Orchard], |family| {
+                tried.push(family);
+                Err::<MergeFamily, _>(RpcError::invalid_parameter("[spend] max_tx_bytes"))
+            })
+            .unwrap_err();
+        assert_eq!(err.code, codes::RPC_INVALID_PARAMETER);
+        assert_eq!(tried, [MergeFamily::Sapling]);
     }
 }
