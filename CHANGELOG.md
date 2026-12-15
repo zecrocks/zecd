@@ -7,7 +7,7 @@ project adheres to [Semantic Versioning](https://semver.org).
 
 ## Unreleased
 
-- zecd uses Zakura Common 7.0.0 and wallet-libraries 0.2.0-rc.2. Sends that target
+- zecd uses Zakura Common 7.0.0 and wallet-libraries 0.2.0-rc.3. Sends that target
   mainnet block 3,685,000, testnet block 4,726,000, or a later block use the NU8 branch
   (0x42e13092). They build as v5 transactions, or as v6 transactions when they carry
   Ironwood actions. zecd also reads v7 transactions and tracks v7 coinbase maturity.

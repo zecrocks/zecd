@@ -126,7 +126,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 # - The crypto and protocol family (`zakura-orchard`, `zakura-primitives`, `zakura-keys`,
 #   `zakura-proofs`, `zakura-sapling-crypto`, `zakura-protocol`, `zakura-address`,
 #   `zakura-transparent`, `zakura-zip321`) uses Common 7.0.0. This release schedules NU8
-#   on mainnet and testnet. The wallet layer uses 0.2.0-rc.2 across all three crates.
+#   on mainnet and testnet. The wallet layer uses 0.2.0-rc.3 across all three crates.
 # - Keep all types that cross the wallet API on compatible versions. In particular, the
 #   wallet uses zip32 0.2 and zcashlabs-shardtree in place of shardtree.
 #
@@ -152,8 +152,8 @@ zcash_encoding = "0.5"
 # and the received-by-address read paths; zecd's own wallets never expose transparent receivers.
 # `pczt` exposes `create_pczt_from_proposal` / `extract_and_store_transaction_from_pczt`, the
 # build/prove/store seam that lets the proving step take a cached Orchard proving key.
-zcash_client_backend = { package = "zakura-client-backend", version = "0.2.0-rc.2", features = ["lightwalletd-tonic-tls-webpki-roots", "orchard", "transparent-inputs", "pczt"] }
-zcash_client_sqlite = { package = "zakura-client-sqlite", version = "0.2.0-rc.2", features = ["unstable", "orchard", "serde", "transparent-inputs"] }
+zcash_client_backend = { package = "zakura-client-backend", version = "0.2.0-rc.3", features = ["lightwalletd-tonic-tls-webpki-roots", "orchard", "transparent-inputs", "pczt"] }
+zcash_client_sqlite = { package = "zakura-client-sqlite", version = "0.2.0-rc.3", features = ["unstable", "orchard", "serde", "transparent-inputs"] }
 zcash_keys = { package = "zakura-keys", version = "7.0.0", features = ["unstable", "orchard"] }
 zcash_primitives = { package = "zakura-primitives", version = "7.0.0" }
 zcash_proofs = { package = "zakura-proofs", version = "7.0.0", features = ["bundled-prover"] }
@@ -171,7 +171,7 @@ sapling = { package = "zakura-sapling-crypto", version = "7.0.0" }
 nonempty = "0.11"
 # PCZT roles (Prover/Signer) for the cached-proving-key send path. The version tracks the
 # `zakura-client-backend` `pczt` feature's own pin.
-pczt = { package = "zakura-pczt", version = "0.2.0-rc.2", default-features = false, features = ["prover", "signer", "orchard", "sapling"] }
+pczt = { package = "zakura-pczt", version = "0.2.0-rc.3", default-features = false, features = ["prover", "signer", "orchard", "sapling"] }
 zip32 = "0.2"
 zip321 = { package = "zakura-zip321", version = "7.0.0" }
 libc = "0.2.186"

@@ -5583,7 +5583,7 @@ MIT License
 ================================================================================
 
 Used by:
-  - zakura-client-backend 0.2.0-rc.2
+  - zakura-client-backend 0.2.0-rc.3
 
 MIT License
 
@@ -5964,7 +5964,7 @@ Used by:
   - tonic-prost 0.14.6
   - type-map 0.5.1
   - zakura-orchard-legacy 7.0.0
-  - zakura-pq-keys 0.2.0-rc.2
+  - zakura-pq-keys 0.2.0-rc.3
 
 MIT License
 
@@ -6627,11 +6627,11 @@ MIT License
 ================================================================================
 
 Used by:
-  - zakura-client-sqlite 0.2.0-rc.2
+  - zakura-client-sqlite 0.2.0-rc.3
   - zakura-equihash 7.0.0
-  - zakura-one-time-ivk 0.2.0-rc.2
-  - zakura-pczt 0.2.0-rc.2
-  - zakura-pir-protocol 0.2.0-rc.2
+  - zakura-one-time-ivk 0.2.0-rc.3
+  - zakura-pczt 0.2.0-rc.3
+  - zakura-pir-protocol 0.2.0-rc.3
 
 The MIT License (MIT)
 
