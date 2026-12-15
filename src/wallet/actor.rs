@@ -2219,6 +2219,28 @@ fn merge_transparent_fee(
         .ok_or_else(|| RpcError::wallet("transparent merge fee overflowed"))
 }
 
+/// Refuse to execute a t→t merge plan once the consensus branch has changed since planning.
+/// `z_mergetoaddress` prices the fee at plan time, and blocks can arrive before the operation
+/// runs. NU8 changes the ZIP 317 transparent input size, so a plan priced before NU8 can carry a
+/// fee the builder rejects after it. The proposal-based merge shapes get the same answer from the
+/// wallet library's acceptance check, through `classify_wallet_err`.
+fn check_merge_plan_branch(
+    net: &ZNetwork,
+    planned: TargetHeight,
+    current: TargetHeight,
+) -> Result<(), RpcError> {
+    let planned_branch = BranchId::for_height(net, BlockHeight::from(planned));
+    let current_branch = BranchId::for_height(net, BlockHeight::from(current));
+    if planned_branch == current_branch {
+        return Ok(());
+    }
+    Err(RpcError::wallet(format!(
+        "The merge was planned for {planned_branch:?}, but {current_branch:?} is active at the \
+         candidate height. Nothing was sent; send again to build it against the current chain \
+         tip."
+    )))
+}
+
 /// Resolve the output pool a shielded `z_mergetoaddress` destination pays into, mirroring
 /// librustzcash's `resolve_shielded_destination`: an Orchard receiver takes delivery precedence
 /// and lands in the Ironwood pool once NU6.3 is active (an Orchard receiver holds Ironwood
@@ -7291,6 +7313,7 @@ impl WalletActor {
                             .map_err(|e| RpcError::misc(format!("merge amount: {e}")))?,
                         fee: Zatoshis::from_u64(fee)
                             .map_err(|e| RpcError::misc(format!("merge fee: {e}")))?,
+                        target_height,
                     }
                 } else {
                     // t→z: a hand-built single-step proposal, the general-funds analogue of
@@ -7949,6 +7972,7 @@ impl WalletActor {
                 to,
                 amount,
                 fee,
+                target_height: planned_target,
             } => {
                 let account_id = self.require_account(None)?;
                 let prover = self.require_prover()?.clone();
@@ -7960,6 +7984,7 @@ impl WalletActor {
                     .ok_or_else(|| {
                         RpcError::wallet("wallet has no chain tip yet; cannot build a transaction")
                     })?;
+                check_merge_plan_branch(&net, planned_target, target_height)?;
                 let recipients = [(to, amount)];
                 tokio::task::block_in_place(move || -> Result<_, RpcError> {
                     build_signed_transparent_tx(
@@ -9944,6 +9969,47 @@ mod tests {
             merge_transparent_fee(&ZNetwork::Test, nu8, 20, P2PKH_OUT).unwrap(),
             MARGINAL * 19
         );
+    }
+
+    /// A t→t merge planned at the last NU7 target and executed at the first NU8 target carries a
+    /// fee priced for the wrong branch, so execution refuses it with the "send again" error that
+    /// `classify_wallet_err` gives the proposal-based merge shapes. A plan that stays within one
+    /// branch executes.
+    #[test]
+    fn merge_plan_refuses_execution_across_nu8() {
+        use super::{check_merge_plan_branch, merge_transparent_fee};
+        use crate::error::codes;
+        use crate::network::ZNetwork;
+        use zcash_client_backend::data_api::wallet::TargetHeight;
+        use zcash_protocol::consensus::BlockHeight;
+
+        let net = ZNetwork::Test;
+        let last_nu7 = TargetHeight::from(NU8_TESTNET - 1);
+        let first_nu8 = TargetHeight::from(NU8_TESTNET);
+        // The fee a 50-input plan carries differs across the boundary.
+        assert_ne!(
+            merge_transparent_fee(&net, BlockHeight::from(last_nu7), 50, P2PKH_OUT).unwrap(),
+            merge_transparent_fee(&net, BlockHeight::from(first_nu8), 50, P2PKH_OUT).unwrap(),
+        );
+
+        let err = check_merge_plan_branch(&net, last_nu7, first_nu8).unwrap_err();
+        assert_eq!(err.code, codes::RPC_WALLET_ERROR);
+        assert!(
+            err.message.ends_with(
+                "Nothing was sent; send again to build it against the current chain tip."
+            ),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("Nu7") && err.message.contains("Nu8"),
+            "{}",
+            err.message
+        );
+
+        check_merge_plan_branch(&net, last_nu7, last_nu7).unwrap();
+        check_merge_plan_branch(&net, TargetHeight::from(PRE_NU8_TESTNET), last_nu7).unwrap();
+        check_merge_plan_branch(&net, first_nu8, TargetHeight::from(NU8_TESTNET + 10)).unwrap();
     }
 
     #[test]
