@@ -1100,9 +1100,12 @@ pub async fn sync_one_batch<C: ChainSource>(
             // `Transaction::is_coinbase`, covering both legacy coinbase inputs and v7 coinbase
             // bundles) so librustzcash's 100-block coinbase-maturity clause and `CoinbaseFilter`
             // partition apply to the UTXO. When the full coinbase tx is already in hand (Zebra /
-            // Zakura backend), store it *before* recording the UTXO: if the coinbase marker write
-            // fails, skip recording the UTXO rather than leaving an immature coinbase classified as
-            // an ordinary spendable output. Once per coinbase tx, not per output.
+            // Zakura backend), store it *before* recording the UTXO, so the UTXO never exists
+            // without the marker. Once per coinbase tx, not per output. A failed store still
+            // records the UTXO, because dropping it would hide the receive until a rescan. The
+            // store is retried after the UTXO is recorded, and a tx stays unmarked in
+            // `coinbase_stored` until a store succeeds, so its next output retries too.
+            let mut coinbase_store_error = None;
             if let Some(tx) = &matched.coinbase_tx {
                 if !coinbase_stored.contains(&tx.txid()) {
                     let stored = tokio::task::block_in_place(|| {
@@ -1112,14 +1115,7 @@ pub async fn sync_one_batch<C: ChainSource>(
                         Ok(_) => {
                             coinbase_stored.insert(tx.txid());
                         }
-                        Err(e) => {
-                            warn!(
-                                "storing coinbase tx {} for a matched receive failed; skipping \
-                                 UTXO to avoid misclassifying coinbase reward: {e}",
-                                tx.txid()
-                            );
-                            continue;
-                        }
+                        Err(e) => coinbase_store_error = Some(e),
                     }
                 }
             }
@@ -1153,6 +1149,22 @@ pub async fn sync_one_batch<C: ChainSource>(
                      the transparent gap window; keep [pools] transparent_gap_limit small and \
                      use transparent_initial_scan for restore depth)"
                 );
+            }
+            if let (Some(tx), Some(first_error)) = (&matched.coinbase_tx, coinbase_store_error) {
+                let retried = tokio::task::block_in_place(|| {
+                    decrypt_and_store_transaction(params, db_data, tx, output.mined_height())
+                });
+                match retried {
+                    Ok(_) => {
+                        coinbase_stored.insert(tx.txid());
+                    }
+                    Err(e) => warn!(
+                        "storing coinbase tx {} for a matched receive failed twice ({first_error}; \
+                         then {e}); its receive is recorded without the coinbase marker, so the \
+                         wallet can select it before it matures until the block is rescanned",
+                        tx.txid()
+                    ),
+                }
             }
             if matched.coinbase_tx.is_none() && matched.coinbase {
                 // The lightwalletd backend knows the output is coinbase but has only the compact
