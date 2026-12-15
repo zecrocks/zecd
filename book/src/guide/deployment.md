@@ -44,11 +44,12 @@ docker compose -f docker-compose.yml -f docker-compose.mainnet.yml up -d
 
 Three things to change before trusting the stack with real funds:
 
-- **Pin Zebra.** The compose file pins `zfnd/zebra:7.0.0` for both networks, which follows
-  NU7 (mainnet block 3,543,405, testnet block 4,465,026). zebra 6.x cannot follow either chain
-  past NU7, so a node on it must be upgraded before then; see [NU7](../quickstart.md#nu7).
-  zebra 7 migrates its state database on first start, and going back to 6.x needs a full
-  resync. The tag is an example. Pin to a release you have verified; Zebra's flags can vary
+- **Pin Zebra, at 8.0.0 or later from NU8.** NU8 activates at mainnet block 3,685,000 and
+  testnet block 4,726,000, and zebra 8.0.0 is the first release that schedules it on both; zebra
+  7.x falls off the chain at activation and zecd refuses it from that height (see
+  [NU8](../quickstart.md#nu8)). The compose file in 0.11.0-rc1 still pins `zfnd/zebra:7.0.0`, so
+  change the `image:` line to `zfnd/zebra:8.0.0` before activation. The regtest tier runs
+  against 8.0.0. The tag is an example. Pin to a release you have verified; Zebra's flags can vary
   between versions. (Zebra tags have no `v` prefix.)
 - **Set a real RPC password.** The shipped configs use `password = "CHANGE-ME"`. On
   mainnet zecd refuses to start while the `[rpc]` password is still that placeholder
@@ -206,15 +207,14 @@ What `/readyz` means is a deployment choice, `[health] readiness`:
 
 - `"synced"` (default): ready only once every wallet is connected, within `max_scan_lag`
   blocks of the tip (default 4), and its transaction-enhancement backlog has drained.
-  Strict: a from-birthday restore stays not-ready until the memo backfill finishes, which on
-  a large wallet takes a long time (`reason` distinguishes
+  Strict: a from-birthday restore stays not-ready until the memo backfill finishes (`reason` distinguishes
   `syncing` from `enhancing`). Use it when clients must not see stale balances or
   incomplete history.
 - `"scanned"` (new in 0.6.4): connected and within `max_scan_lag` of the tip, without the
   drained-backlog term. Balances and note spendability are current in this state, since
-  both come from the block scan; only history completeness lags. Use it for a large wallet
-  whose memo backfill would otherwise hold readiness back for hours. Before 0.9.0 it was also
-  the answer to a wallet with many transparent UTXOs whose backlog made `/readyz` flap after
+  both come from the block scan; only history completeness lags. Before 0.10.0 it was the
+  workaround for a large wallet whose memo backfill held readiness back for hours, and before
+  0.9.0 for a wallet with many transparent UTXOs whose backlog made `/readyz` flap after
   routine sends. See the [operations runbook](operations.md#monitoring-and-alerting).
 - `"connected"`: ready as soon as the backend is connected and its chain tip is past the
   wallet's birthday (a sanity check that zecd is talking to the right, live network). Does

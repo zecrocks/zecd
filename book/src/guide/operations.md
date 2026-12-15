@@ -175,8 +175,10 @@ a slow restore can be attributed to the upstream or to this host from one read:
   split for that range.
 - `enhance_totals`, for the memo drain that follows: `passes`, `serviced`, and `requests_ms`
   (reading the request table), `upstream_ms` (waiting on fetches), `apply_ms` (storing the
-  results), `per_request_ms`. The drain is bound by upstream round trips and the single
-  writer, so it does not scale with this host's cores the way the scan does.
+  results), `per_request_ms`. Since 0.10.0 a pass is split further: `parse_ms` (carved out of
+  `upstream_ms`), `decrypt_ms`, `requests_db_ms`, `pass_tail_ms`, `sync_step_ms`,
+  `loop_other_ms`, and the current `pass_size`. The drain is bound by upstream round trips and
+  the single writer, so it does not scale with this host's cores the way the scan does.
 
 Readiness modes, strictest first:
 
@@ -186,10 +188,9 @@ Readiness modes, strictest first:
   backfilling memos.
 - `"scanned"` (new in 0.6.4): connected and within `max_scan_lag` of the tip, without the
   empty-backlog term. Balances and note spendability come from the block scan and are
-  current in this state; only history completeness lags. Choose it for a large wallet whose
-  memo backfill takes hours (see [Limitations](../limitations.md)), or, before 0.9.0, for a
-  wallet holding many transparent UTXOs whose backlog flapped readiness after routine sends
-  (see below).
+  current in this state; only history completeness lags. Before 0.10.0 it was the workaround
+  for a large wallet whose memo backfill took hours, and before 0.9.0 for a wallet holding many
+  transparent UTXOs whose backlog flapped readiness after routine sends (see below).
 - `"connected"`: ready once the backend is connected and its tip is past the wallet's
   birthday. Does not wait for the scan at all, so readiness never flaps during a long
   catch-up; reads may lag the tip arbitrarily.
@@ -199,7 +200,7 @@ A 503 body carries a `reason`. Route alerts on it:
 | `reason` | Meaning | Action |
 |---|---|---|
 | `upstream_down` | Zebra unreachable | Page someone. |
-| `upstream_not_upgraded` | The node never adopted a network upgrade this build follows, and the upgrade is in force (since 0.9.0; see [NU7](../quickstart.md#nu7)). The wallet does not scan the node's chain past the activation height | Upgrade the node. zecd reconnects on its own. |
+| `upstream_not_upgraded` | The node never adopted a network upgrade this build follows, and the upgrade is in force (since 0.9.0; see [NU8](../quickstart.md#nu8)). The wallet does not scan the node's chain past the activation height | Upgrade the node. zecd reconnects on its own. |
 | `actor_down` | A wallet's writer actor died | Restart the process. |
 | `enhancing` | Scanned to tip, still backfilling memos (`"synced"` mode only; `"scanned"` and `"connected"` stay ready) | Wait; watch `pending_enhancements` trend to zero. If it recurs after ordinary sends rather than after a restore, see the note below. |
 | `syncing` | Normal block catch-up | Wait. |
@@ -527,6 +528,25 @@ defaults to the previous behaviour.
   instead of waiting for the scan; see [`[spend] max_send_catchup_blocks`](../configuration.md#spend).
 - The wallet's own change becomes spendable at its 4th confirmation by default, not its 3rd.
 - Building from source needs Rust 1.97. Binary and package users are unaffected.
+
+**Upgrading onto 0.10.0.** The wallet database gains five migrations on first start (three
+indexes and two tables zecd does not use), and 0.9.0 cannot open the result. **Copy the wallet
+directory first** if you might go back. No configuration key or response shape changed, and
+the one new key, [`[sync] enhance_pass_budget_secs`](../configuration.md#sync), defaults to the
+previous behaviour's bound.
+
+**Upgrading onto 0.11.0-rc1** is required before NU8 activates (mainnet block 3,685,000; see
+[NU8](../quickstart.md#nu8)):
+
+- The node must schedule NU8: zebra 8.0.0 or zakura 1.10.0 or later. Upgrade it first; zecd
+  warns about an older node before the height and refuses it from the height on. The
+  0.11.0-rc1 compose file still names `zfnd/zebra:7.0.0`; change it.
+- The wallet database takes the 0.2 wallet crates' migrations on first start, and 0.10.x cannot
+  open the result. Their duration on a large existing wallet has not been measured. **Copy the
+  wallet directory first.**
+- From NU8, a send to a Sapling address must be funded from Sapling notes; otherwise it fails
+  with `-4`.
+- No configuration key or response shape changed.
 
 Downgrades across DB migrations are not supported. If you need a rollback path, stop the
 daemon and snapshot the datadir first. The worst case of a lost datadir is a from-seed

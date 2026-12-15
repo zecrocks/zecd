@@ -24,7 +24,9 @@ things break that, and they are independent:
    `valueBalance` field (consensus requires it). The recipient stays hidden, but the transferred
    amount is public. Sapling, Orchard and Ironwood are three distinct pools here, so this covers
    an Ironwood-funded send paying a Sapling address, and equally a send that drains legacy
-   Orchard V2 notes into Ironwood.
+   Orchard V2 notes into Ironwood. From NU8 the wallet does not move value into Sapling
+   at all: a transaction with Sapling outputs spends only Sapling funds, so a send to a Sapling
+   address funded from any other pool fails with `-4` whatever the policy.
 3. **Funding a send from transparent UTXOs.** Spending the wallet's own t-address coins puts them
    in the transaction as inputs, which publishes the *sender's* addresses and the amounts held at
    them, and links them to each other. This is true even when the change shields: a shielding

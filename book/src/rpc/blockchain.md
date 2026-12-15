@@ -47,7 +47,8 @@ Chain and sync overview for the routed wallet.
     "5ba81b19": { "name": "Overwinter", "activationheight": 347500, "status": "active" },
     "...": "one entry per scheduled upgrade, oldest first",
     "37a5165b": { "name": "NU6.3", "activationheight": 3428143, "status": "active" },
-    "77190ad9": { "name": "NU7", "activationheight": 3543405, "status": "pending" }
+    "77190ad9": { "name": "NU7", "activationheight": 3543405, "status": "pending" },
+    "42e13092": { "name": "NU8", "activationheight": 3685000, "status": "pending" }
   },
   "consensus": { "chaintip": "37a5165b", "nextblock": "37a5165b" },
   "warnings": ""
@@ -78,7 +79,8 @@ Chain and sync overview for the routed wallet.
 - `consensus` (*new in 0.9.0*): `{chaintip, nextblock}`, the branch ids in force at `headers`
   and at the block after it.
 - `warnings`: `""`, except while the wallet refuses its upstream because the node never adopted
-  a network upgrade this build follows (since 0.9.0; see [NU7](../quickstart.md#nu7)). It then
+  a network upgrade this build follows (since 0.9.0; see [NU8](../quickstart.md#nu8) and
+  [NU7](../quickstart.md#nu7)). It then
   carries the explanation.
 
 **vs Bitcoin Core**: same field names and types for every field Core also has; `upgrades` and

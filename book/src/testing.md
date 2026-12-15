@@ -60,8 +60,8 @@ push to main as a matrix of node and upstream:
 | `zakura, zecd` | zakurad | the node's JSON-RPC (`zebra://`) | the full list below |
 | `zebra, zecd-lwd` | zebrad | a lightwalletd in front of it | `regtest_lwd` plus the funded, transparent, shielding and merge binaries rerun in light mode |
 
-Each node runs a pinned image (zebra 7.0.0 and zakura 1.7.0 as of 0.9.0, the releases that
-follow NU7) on PRs and pushes; the weekly schedule runs every leg against
+Each node runs a pinned image (zebra 8.0.0 and zakura 1.10.1 as of 0.11.0-rc1, releases that
+schedule NU8 on mainnet) on PRs and pushes; the weekly schedule runs every leg against
 both the pinned image and `latest` as an upstream canary. Funding comes from a pinned
 released zecd. The same workflow runs `tests/embedded_regtest.rs`, the
 [library](library.md) end to end through `Node::call`.
@@ -84,7 +84,10 @@ released zecd. The same workflow runs `tests/embedded_regtest.rs`, the
   `regtest_ironwood.rs` (NU6.3 pool structure), `regtest_orchard_v2_spend.rs` (a note
   received in the Orchard pool before NU6.3 activates and spent after it), and
   `regtest_stale_node.rs` (a node that never adopted NU7: warned about before the activation
-  height, refused past it, on both backends).
+  height, refused past it, on both backends), and `regtest_nu8_crossing.rs` (shielded and
+  transparent funds received before NU8 spent after it, and an Orchard-funded send to a
+  Sapling address refused from NU8; it sets its own `ZECD_REGTEST_NU8_HEIGHT`, while the rest
+  of the tier keeps NU8 off).
 - The transparent binaries (see [Transparent addresses](guide/transparent.md)):
   `regtest_transparent.rs` (0-conf and confirmed t-address receive),
   `regtest_transparent_t2t.rs` (fully-transparent spend under `AllowFullyTransparent`, change

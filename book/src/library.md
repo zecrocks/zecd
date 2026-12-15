@@ -6,7 +6,7 @@ The crate is published on [crates.io](https://crates.io/crates/zecd).
 
 ```toml
 [dependencies]
-zecd = { version = "0.9", default-features = false }
+zecd = { version = "0.10", default-features = false }
 ```
 
 `default-features = false` drops the two feature gates below, so neither axum nor clap enters
