@@ -2365,11 +2365,6 @@ fn select_transparent_inputs(
     None
 }
 
-/// If *every* payment in `request` targets a bare transparent (P2PKH/P2SH) address, return the
-/// parsed `(address, amount)` recipients - the signal that `do_send` should take the
-/// fully-transparent build path. Returns `Ok(None)` if any recipient has a shielded receiver (so
-/// the caller falls back to the shielded proposal path), or if the request has no payments. A
-/// payment missing an amount is `-8`.
 /// Defensive no-progress guard shared by both the delegated and manual `z_mergetoaddress` paths:
 /// if a **self-merge** (`dest_is_mine`) selected only 1 note that is already in `dest_pool` while
 /// other eligible notes remain unmerged, refuse rather than burning fees in a self-merge loop.
