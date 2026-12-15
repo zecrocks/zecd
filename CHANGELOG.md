@@ -5,6 +5,47 @@ All notable changes to zecd are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com), and this
 project adheres to [Semantic Versioning](https://semver.org).
 
+## [0.11.0-rc1] - 2026-12-15
+
+NU8 support, on the Zakura Common 7.0 crates. No configuration key, RPC or response shape
+changed.
+
+Take it before NU8 activates on mainnet at block 3,685,000, expected around 2026-12-17 03:20 to
+03:35 UTC (the height is fixed; the time drifts with block production). From that block 0.10.0
+builds transactions that upgraded nodes reject.
+
+**Read before deploying.**
+- Upgrade the node too: zebra 8.0.0 or zakura 1.10.0 or later. An older node (zebra 7.x,
+  zebra 8.0.0-rc.1, zakura 1.9 and earlier) is flagged ahead of the mainnet height and refused
+  from it, and it falls off the chain at activation.
+- The wallet database takes the 0.2 wallet crates' migrations on first start and does not open
+  under 0.10.0 again. The migration of a large existing wallet has not been timed. Copy the
+  wallet directory first if you might need to go back.
+
+### Added
+- **NU8.** From mainnet block 3,685,000 and testnet block 4,726,000, transactions commit to the
+  NU8 consensus branch id (`0x42e13092`). `getnetworkinfo.protocolversion` reports 170210 on
+  mainnet and 170200 on testnet (ZIP 280), and `getblockchaininfo.upgrades` lists NU8. On
+  regtest it is opt-in through `ZECD_REGTEST_NU8_HEIGHT`, which must be above
+  `ZECD_REGTEST_NU7_HEIGHT`.
+
+### Changed
+- **Zakura Common 7.0.0-rc.1.** The crypto and protocol crates move from 5.4 to 7.0.0-rc.1, the
+  wallet layer to `zakura-client-backend`/`zakura-client-sqlite`/`zakura-pczt` 0.2.0-rc.1, and
+  `zakura-zcash-script` to 0.0.4-rc.1. 7.0 is the first family that schedules NU8. Viewing keys
+  and addresses encode exactly as before, so `keys.toml` pins keep matching.
+- **From NU8 a transaction with Sapling outputs spends only Sapling funds.** An Orchard-funded
+  send to a Sapling address fails with `-4` rather than crossing pools. A newly issued default
+  address leaves out its Sapling receiver where an Orchard one is available.
+- **The regtest tier runs against zebra 8.0.0 and zakura 1.10.1**, and a new test spends
+  shielded and transparent funds received before NU8 after it activates.
+
+### Security
+- `RUSTSEC-2026-0620` (`curve25519-dalek` 4.1.3, reached through `age` 0.12) is accepted with a
+  documented exception: the affected AVX-512 backend is compiled only by nightly toolchains,
+  and every zecd build uses stable. `serde_json` moves to 1.0.157 for RUSTSEC-2026-0649, -0650
+  and -0659.
+
 ## [0.10.0] - 2026-11-24
 
 The 0.10.0 line, released as `0.10.0-rc1`. Everything below is relative to 0.9.0; the
