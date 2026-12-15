@@ -31,8 +31,8 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use zecd_regtest_harness::{
     attach_backend, derive_address_offline, pick_port, resolve_node_bin,
-    start_funded_chain_live_with_schedule, zecd_bin, RegtestNode, Zebrad, Zecd, ZecdConfig,
-    COINBASE_MATURITY, NU6_3_ACTIVATION_HEIGHT, NU8_ACTIVATION_HEIGHT,
+    start_funded_chain_live_with_schedule, zecd_bin, RegtestNode, RpcError, Zebrad, Zecd,
+    ZecdConfig, COINBASE_MATURITY, NU6_3_ACTIVATION_HEIGHT, NU8_ACTIVATION_HEIGHT,
 };
 
 /// NU7 activation height used across NU8 tests (above NU6.3's 8, multiple of 3 per ZIP 259).
@@ -47,6 +47,12 @@ const NU8_MINER_MNEMONIC: &str = "mechanic vehicle helmet decide plug gorilla fr
 midnight culture idea mountain fame park social drip bid doctor scatter glance defy moment stage";
 /// 1 ZEC in zatoshis.
 const FUND_ZATOSHIS: u64 = 100_000_000;
+/// The code zecd gives a ZIP 219 rejection (`RPC_INVALID_PARAMETER`).
+const RPC_INVALID_PARAMETER: i64 = -8;
+/// zecd's ZIP 219 rejection message. Must equal `ZIP219_SAPLING_DEPOSIT_MSG` in
+/// `src/wallet/actor.rs`.
+const ZIP219_SAPLING_DEPOSIT_MSG: &str = "Cannot move value into the Sapling pool once NU8 is \
+     active: ZIP 219 closes Sapling deposits (only Sapling-to-Sapling spends are permitted).";
 
 const SYNC_TIMEOUT: Duration = Duration::from_secs(240);
 const OP_TIMEOUT: Duration = Duration::from_secs(240);
@@ -130,10 +136,15 @@ async fn await_op_txid(zecd: &Zecd, opid: &str) -> String {
 }
 
 /// Assert that a `z_sendmany` call is rejected - either synchronously at RPC time or as a failed
-/// async operation - and return the error message for diagnostics.
-async fn expect_sendmany_rejected(zecd: &Zecd, params: Value, label: &str) -> String {
+/// async operation - and return the error code (`None` for a transport error) and message.
+async fn expect_sendmany_rejected(
+    zecd: &Zecd,
+    params: Value,
+    label: &str,
+) -> (Option<i64>, String) {
     match zecd.call("z_sendmany", params).await {
-        Err(e) => format!("{e}"),
+        Err(RpcError::Rpc { code, message }) => (Some(code), message),
+        Err(e) => (None, format!("{e}")),
         Ok(val) => {
             let opid = val
                 .as_str()
@@ -154,10 +165,13 @@ async fn expect_sendmany_rejected(zecd: &Zecd, params: Value, label: &str) -> St
                 waited["status"], "failed",
                 "{label}: expected failure under ZIP 219, but got: {waited}"
             );
-            waited["error"]["message"]
-                .as_str()
-                .unwrap_or("")
-                .to_string()
+            (
+                waited["error"]["code"].as_i64(),
+                waited["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string(),
+            )
         }
     }
 }
@@ -435,7 +449,7 @@ async fn regtest_nu8_v7_coinbase_sends_and_rawtx() {
         .as_str()
         .expect("sapling address string")
         .to_string();
-    let iw_err = expect_sendmany_rejected(
+    let (iw_code, iw_err) = expect_sendmany_rejected(
         &zecd,
         json!([
             own_orchard_ua,
@@ -447,9 +461,10 @@ async fn regtest_nu8_v7_coinbase_sends_and_rawtx() {
         "Ironwood -> Sapling deposit under NU8",
     )
     .await;
-    assert!(
-        iw_err.contains("ZIP 219") || iw_err.contains("Sapling"),
-        "expected ZIP 219 Sapling deposit rejection, got: {iw_err}"
+    assert_eq!(
+        (iw_code, iw_err.as_str()),
+        (Some(RPC_INVALID_PARAMETER), ZIP219_SAPLING_DEPOSIT_MSG),
+        "expected the ZIP 219 Sapling deposit rejection"
     );
 }
 
@@ -659,7 +674,14 @@ async fn regtest_nu8_zip219_sapling_closure_and_drain() {
         .send(&sapling_ua, FUND_ZATOSHIS / 2)
         .await
         .expect_err("external funder deposit to Sapling must be rejected post-NU8");
-    eprintln!("ZIP 219 funder->Sapling rejected: {ext_err:#}");
+    // The funder's `z_sendmany` fails in its operation, and `Funder::send` quotes the
+    // operation's status JSON.
+    let ext_err = format!("{ext_err:#}");
+    assert!(
+        ext_err.contains(&format!("\"code\":{RPC_INVALID_PARAMETER}"))
+            && ext_err.contains(&format!("\"message\":\"{ZIP219_SAPLING_DEPOSIT_MSG}\"")),
+        "expected the ZIP 219 Sapling deposit rejection, got: {ext_err}"
+    );
 
     let deadline = Instant::now() + SYNC_TIMEOUT;
     let post_unspent = loop {
