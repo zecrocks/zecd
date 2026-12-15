@@ -179,8 +179,9 @@ const NU6_2_ACTIVATION_HEIGHT: u32 = 4;
 /// accepts the `"NU6.3"` activation-height key.
 pub const NU6_3_ACTIVATION_HEIGHT: u32 = 8;
 
-/// Default NU8 activation height for dedicated NU8 regtest flows (above NU7's 12).
-/// Matches `REGTEST_NU8_HEIGHT` in `.github/workflows/regtest.yml`.
+/// NU8 activation height for the early-NU8 flow in `tests/regtest_nu8.rs`, above NU7's 12. That
+/// test exports it as `ZECD_REGTEST_NU8_HEIGHT` for the node, zecd and the funder it starts. No CI
+/// workflow sets the variable, and the CI regtest tier does not run `regtest_nu8`.
 pub const NU8_ACTIVATION_HEIGHT: u32 = 16;
 
 /// NU7 activation height for the regtest chain, from `ZECD_REGTEST_NU7_HEIGHT` - the same variable
