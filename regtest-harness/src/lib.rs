@@ -203,9 +203,9 @@ pub fn regtest_nu7_height() -> Option<u32> {
 /// NU8 activation height for the regtest chain, from `ZECD_REGTEST_NU8_HEIGHT`, on
 /// [`regtest_nu7_height`]'s terms: the variable `zecd`'s `network::regtest()` reads, so the node
 /// and the wallet under test agree by construction. Unset - the tier's default - leaves NU8 off
-/// the chain; only `regtest_nu8_crossing` sets it, because it needs a node that accepts the `NU8`
-/// activation-height key (zebrad >= 8.0.0-rc.0) and a pre-NU8 funder cannot send past it. A
-/// height must sit above the NU7 one.
+/// the chain; only `regtest_nu8_crossing` sets it, because a pre-NU8 funder cannot send past it
+/// and the node must accept the `NU8` activation-height key (zebrad >= 8.0.0-rc.0, zakura >=
+/// 1.10.0). A height must sit above the NU7 one.
 pub fn regtest_nu8_height() -> Option<u32> {
     let s = std::env::var("ZECD_REGTEST_NU8_HEIGHT").ok()?;
     Some(
@@ -640,7 +640,8 @@ fn zebrad_toml(
     let nu7_line = nu7_height
         .map(|h| format!("NU7 = {h}\n"))
         .unwrap_or_default();
-    // NU8, likewise only when asked for (see `regtest_nu8_height`). Needs zebrad >= 8.0.0-rc.0.
+    // NU8, likewise only when asked for (see `regtest_nu8_height`). Needs zebrad >= 8.0.0-rc.0
+    // or zakura >= 1.10.0.
     let nu8_line = nu8_height
         .map(|h| format!("NU8 = {h}\n"))
         .unwrap_or_default();

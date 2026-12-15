@@ -24,7 +24,8 @@
 //! The pinned funder predates NU8, so it is used only before activation; after it, nothing here
 //! asks it for anything. Its own binary because it sets `ZECD_REGTEST_NU8_HEIGHT` for the whole
 //! process (zecd reads it at startup, and the node config is written from it), and because it
-//! needs a node that knows NU8 (zebrad >= 8.0.0-rc.0): `regtest.yml` runs it in its own job.
+//! needs a node that knows NU8 (zebrad >= 8.0.0-rc.0, zakura >= 1.10.0; the tier's pins are
+//! zebrad 8.0.0 and zakurad 1.10.1): `regtest.yml` runs it on both node legs.
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -139,7 +140,7 @@ async fn received(zecd: &Zecd) -> Vec<(String, u64)> {
 async fn regtest_pre_nu8_funds_spend_after_nu8() {
     let Some(node_bin) = resolve_node_bin() else {
         eprintln!(
-            "SKIP: set {} to an NU8-capable node (zebrad >= 8.0.0-rc.0) to run the NU8 crossing \
+            "SKIP: set {} to an NU8-capable node (zebrad >= 8.0.0, zakura >= 1.10.0) to run the NU8 crossing \
              e2e. The harness still compiled.",
             RegtestNode::from_env().bin_env()
         );

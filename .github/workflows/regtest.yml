@@ -36,11 +36,11 @@ on:
   workflow_dispatch:
     inputs:
       zebra-image:
-        description: "zfnd/zebra image tag to test against (e.g. 7.0.0, latest)"
+        description: "zfnd/zebra image tag to test against (e.g. 8.0.0, latest)"
         required: false
         default: ""
       zakura-image:
-        description: "zakuracore/zakura image tag to test against (e.g. 1.8.8, latest)"
+        description: "zakuracore/zakura image tag to test against (e.g. 1.10.1, latest)"
         required: false
         default: ""
       stress:
@@ -94,11 +94,14 @@ on:
 # and a manual dispatch can name any tag. Bumping a node = changing its one value here (the harness
 # drives the node purely over JSON-RPC, so nothing else needs to move in lockstep).
 #
-# Both pins follow NU7 on mainnet: zebra 7.0.0 is the release that scheduled it, and zakura 1.8.8
-# is the current release of the line that did (1.7.0; the harness drives either over JSON-RPC
-# alone). 1.8.8's default build leaves out Sprout verification (the `sprout` cargo feature),
-# which a regtest chain never needs: it has no JoinSplits. The regtest chain activates NU7 too (REGTEST_NU7_HEIGHT below), so every PR runs against
-# the consensus rules, config validation and RPC surface the network now requires.
+# Both pins follow NU8 on mainnet (block 3,685,000): zebra 8.0.0 is the first zebra release that
+# schedules it there, and zakura 1.10.1 the current release of the line that does (1.10.0; the
+# harness drives either over JSON-RPC alone). A node that never adopted NU8 is refused from that
+# height, so these are the nodes an operator runs from then on. Neither needs Sprout verification
+# here: a regtest chain has no JoinSplits. The regtest chain activates NU7 too
+# (REGTEST_NU7_HEIGHT below), so every PR runs against the consensus rules, config validation and
+# RPC surface the network now requires; NU8 is activated only by `regtest_nu8_crossing`, which
+# sets its own height (the pinned funder predates NU8 and pays only before it).
 #
 # IMPORTANT: no workflow env var may start with `ZEBRA_` or `ZAKURA_` - zebrad/zakurad parse
 # such-prefixed environment variables as config overrides and exit with "unknown field" on ones
@@ -106,8 +109,8 @@ on:
 # second line of defence.) NB `ZEBRAD_*`/`ZAKURAD_*` (with the trailing D) are safe - the prefix
 # match requires the underscore right after `ZEBRA`/`ZAKURA`.
 env:
-  ZEBRAD_IMAGE_PINNED: "7.0.0"
-  ZAKURAD_IMAGE_PINNED: "1.8.8"
+  ZEBRAD_IMAGE_PINNED: "8.0.0"
+  ZAKURAD_IMAGE_PINNED: "1.10.1"
   # The regtest NU7 activation height: above NU6.3's 8 and a multiple of 3, as ZIP 259 requires
   # of every NU7 activation height. Passed to each step that starts a regtest stack as
   # ZECD_REGTEST_NU7_HEIGHT, and part of the chain-snapshot cache key. Named without the `ZECD_`
@@ -156,7 +159,7 @@ env:
   # The harness --test targets for the standard (zecd) suite. Both node legs (zebra and zakura)
   # run this full list; only the zecd-lwd leg overrides it with its own subset (see the matrix
   # `include` below). Extended/stress tests skip in seconds unless their gate is set.
-  HARNESS_TESTS: "--test regtest_e2e --test regtest_binding --test regtest_migration --test regtest_funded --test regtest_ironwood --test regtest_orchard_v2_spend --test regtest_sapling --test regtest_transparent --test regtest_transparent_t2t --test regtest_transparent_gap --test regtest_transparent_offline_restore --test regtest_transparent_preexpose_responsive --test regtest_transparent_recovery_window --test regtest_shielding --test regtest_mergetoaddress --test regtest_coinbase --test regtest_hang --test regtest_stale_node --test regtest_reorg --test regtest_multiwallet --test regtest_restore --test regtest_watchonly --test regtest_fleet --test regtest_stress_notes"
+  HARNESS_TESTS: "--test regtest_e2e --test regtest_binding --test regtest_migration --test regtest_funded --test regtest_ironwood --test regtest_orchard_v2_spend --test regtest_sapling --test regtest_transparent --test regtest_transparent_t2t --test regtest_transparent_gap --test regtest_transparent_offline_restore --test regtest_transparent_preexpose_responsive --test regtest_transparent_recovery_window --test regtest_shielding --test regtest_mergetoaddress --test regtest_coinbase --test regtest_hang --test regtest_stale_node --test regtest_reorg --test regtest_multiwallet --test regtest_restore --test regtest_watchonly --test regtest_fleet --test regtest_stress_notes --test regtest_nu8_crossing"
 
 concurrency:
   group: regtest-${{ github.event_name }}-${{ github.ref }}
@@ -217,15 +220,7 @@ jobs:
             # little; drop it back if the per-binary timing table shows binaries starved rather
             # than slots idle.
             jobs: 8
-          # NU8: pre-NU8 funds (shielded and transparent) spent after activation. Its own leg
-          # because it needs a node that knows NU8, which the pinned baselines (zebrad 7.0.0,
-          # zakura 1.8.8) do not: `node_tag` pins this leg's image whatever the trigger. The test
-          # sets its own `ZECD_REGTEST_NU8_HEIGHT`; the rest of the tier keeps NU8 off.
-          - node: zebra
-            suite: nu8
-            node_tag: 8.0.0-rc.1
-            tests: --test regtest_nu8_crossing
-    name: regtest (${{ matrix.node }}, ${{ matrix.suite }}, ${{ matrix.node_tag || matrix.image }})
+    name: regtest (${{ matrix.node }}, ${{ matrix.suite }}, ${{ matrix.image }})
     steps:
       - uses: actions/checkout@v4
 
@@ -280,7 +275,6 @@ jobs:
               esac
               ;;
           esac
-          if [ -n "${{ matrix.node_tag }}" ]; then tag="${{ matrix.node_tag }}"; fi
           echo "Testing zecd against $repo:$tag (node=${{ matrix.node }})"
           echo "NODE_IMAGE=$repo:$tag" >> "$GITHUB_ENV"
           echo "NODE_BIN_NAME=$binname" >> "$GITHUB_ENV"
@@ -466,7 +460,7 @@ jobs:
           ZECD_STRESS_NOTE_COUNT: ${{ inputs.stress-note-count }}
           # The shielded-coinbase e2e needs a zebrad whose block template builds valid shielded
           # coinbase (zebra >= 6.0.0; 5.0.0's Orchard coinbase proof fails its own validation),
-          # and self-skips otherwise. The pinned image (7.0.0) and `latest` both have the
+          # and self-skips otherwise. The pinned image (8.0.0) and `latest` both have the
           # capability, so a skip is a failure everywhere except a manual dispatch that names a
           # custom (possibly older) image - guards against the test silently never running. Both
           # node legs run the coinbase suite, and zakura inherits zebra's template code, so the
