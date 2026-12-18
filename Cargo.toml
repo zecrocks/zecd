@@ -126,8 +126,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 # - The crypto and protocol family (`zakura-orchard`, `zakura-primitives`, `zakura-keys`,
 #   `zakura-proofs`, `zakura-sapling-crypto`, `zakura-protocol`, `zakura-address`,
 #   `zakura-transparent`, `zakura-zip321`) releases in lockstep and is asked for at one version,
-#   `7.0.0-rc.1`, matching the wallet layer (`zakura-client-backend`/`zakura-client-sqlite`/
-#   `zakura-pczt` 0.2.0-rc.1), which requires `^7.0.0-rc.1` of each. A *second* copy of any
+#   `7.0.1-rc.3`, matching the wallet layer (`zakura-client-backend` 0.2.0-rc.9,
+#   `zakura-client-sqlite` 0.2.0-rc.10, `zakura-pczt` 0.2.0-rc.8), which requires `^7.0.1-rc.3`
+#   of each. A *second* copy of any
 #   member would be a second, incompatible type family. 7.0 is the family that schedules NU8
 #   (branch id 0x42e13092): testnet 4,726,000, mainnet 3,685,000; no 5.x or 6.x release has a
 #   height for it, so a build on one keeps committing to NU7 past activation. 4.0.0 was the
@@ -156,8 +157,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 # `ProvingKeyCache::build` arms once via `ProvingKey::prepare_proving()` - the prover
 # then commits through the prepared tables on bounded-width thread pools. Without the feature
 # that call is a no-op returning `false`.
-orchard = { package = "zakura-orchard", version = "7.0.0-rc.1", default-features = false, features = ["circuit", "orbits", "backend-halo2"] }
-zcash_address = { package = "zakura-address", version = "7.0.0-rc.1" }
+orchard = { package = "zakura-orchard", version = "7.0.1-rc.3", default-features = false, features = ["circuit", "orbits", "backend-halo2"] }
+zcash_address = { package = "zakura-address", version = "7.0.1-rc.3" }
 # `CompactSize` builds the length-prefixed preimage for the `signmessage`/`verifymessage`
 # message hash (magic + message, each CompactSize-prefixed, double-SHA256), byte-identical to
 # zcashd's `rpc/misc.cpp` and zallet. 0.5, matching the rest of the Zakura stack (the 5.4
@@ -167,18 +168,18 @@ zcash_encoding = "0.5"
 # and the received-by-address read paths; zecd's own wallets never expose transparent receivers.
 # `pczt` exposes `create_pczt_from_proposal` / `extract_and_store_transaction_from_pczt`, the
 # build/prove/store seam that lets the proving step take a cached Orchard proving key.
-zcash_client_backend = { package = "zakura-client-backend", version = "0.2.0-rc.1", features = ["lightwalletd-tonic-tls-webpki-roots", "orchard", "transparent-inputs", "pczt"] }
-zcash_client_sqlite = { package = "zakura-client-sqlite", version = "0.2.0-rc.1", features = ["unstable", "orchard", "serde", "transparent-inputs"] }
-zcash_keys = { package = "zakura-keys", version = "7.0.0-rc.1", features = ["unstable", "orchard"] }
-zcash_primitives = { package = "zakura-primitives", version = "7.0.0-rc.1" }
-zcash_proofs = { package = "zakura-proofs", version = "7.0.0-rc.1", features = ["bundled-prover"] }
-zcash_protocol = { package = "zakura-protocol", version = "7.0.0-rc.1", features = ["local-consensus"] }
-zcash_transparent = { package = "zakura-transparent", version = "7.0.0-rc.1" }
+zcash_client_backend = { package = "zakura-client-backend", version = "0.2.0-rc.9", features = ["lightwalletd-tonic-tls-webpki-roots", "orchard", "transparent-inputs", "pczt"] }
+zcash_client_sqlite = { package = "zakura-client-sqlite", version = "0.2.0-rc.10", features = ["unstable", "orchard", "serde", "transparent-inputs"] }
+zcash_keys = { package = "zakura-keys", version = "7.0.1-rc.3", features = ["unstable", "orchard"] }
+zcash_primitives = { package = "zakura-primitives", version = "7.0.1-rc.3" }
+zcash_proofs = { package = "zakura-proofs", version = "7.0.1-rc.3", features = ["bundled-prover"] }
+zcash_protocol = { package = "zakura-protocol", version = "7.0.1-rc.3", features = ["local-consensus"] }
+zcash_transparent = { package = "zakura-transparent", version = "7.0.1-rc.3" }
 # Script asm rendering + standard-script solver for `getrawtransaction` (already in the
 # tree via zcash_transparent). From 5.4 the family takes Zakura's fork of the crate Zallet uses for
 # this, so zecd follows: a crates.io `zcash_script` beside it would be a second type family.
-zcash_script = { package = "zakura-zcash-script", version = "0.0.4-rc.1" }
-sapling = { package = "zakura-sapling-crypto", version = "7.0.0-rc.1" }
+zcash_script = { package = "zakura-zcash-script", version = "0.0.4" }
+sapling = { package = "zakura-sapling-crypto", version = "7.0.1-rc.3" }
 # `NonEmpty` is the shape librustzcash's proposal API speaks (`ShieldedInputs::from_parts`,
 # `Proposal` steps); needed by the hand-built z_mergetoaddress proposals. Same version the
 # librustzcash workspace pins, so the types unify - which is why this stays at 0.11 rather than
@@ -186,9 +187,9 @@ sapling = { package = "zakura-sapling-crypto", version = "7.0.0-rc.1" }
 nonempty = "0.11"
 # PCZT roles (Prover/Signer) for the cached-proving-key send path. The version tracks the
 # `zakura-client-backend` `pczt` feature's own pin.
-pczt = { package = "zakura-pczt", version = "0.2.0-rc.1", default-features = false, features = ["prover", "signer", "orchard", "sapling"] }
+pczt = { package = "zakura-pczt", version = "0.2.0-rc.8", default-features = false, features = ["prover", "signer", "orchard", "sapling"] }
 zip32 = "0.2"
-zip321 = { package = "zakura-zip321", version = "7.0.0-rc.1" }
+zip321 = { package = "zakura-zip321", version = "7.0.1-rc.3" }
 libc = "0.2.186"
 # Single-instance guard: an advisory exclusive lock on `<datadir>/.lock` so two zecd processes
 # can't operate on the same data directory at once (mirrors zallet / zcashd). Linux only needs
@@ -245,8 +246,8 @@ mimalloc-secure = ["mimalloc", "mimalloc/secure"]
 # regtest via `ZECD_REGTEST_NU8_HEIGHT` (unset by default, which keeps a regtest chain at NU7).
 # Every dependency here is a crates.io release and there are no git pins or
 # `[patch.crates-io]` entries, but not every one is a *stable* release: the Zakura wallet layer
-# (`zakura-client-backend`/`zakura-client-sqlite`/`zakura-pczt` 0.2.0-rc.1) is still on release
-# candidates, and so is the 7.0 crypto family (`7.0.0-rc.1`), the only one that carries NU8.
+# (`zakura-client-backend`/`zakura-client-sqlite`/`zakura-pczt` 0.2.0) is still on release
+# candidates, and so is the 7.0 crypto family (`7.0.1-rc.3`), the only one that carries NU8.
 
 [dev-dependencies]
 tempfile = "3"

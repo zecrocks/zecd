@@ -25,7 +25,7 @@
 //! asks it for anything. Its own binary because it sets `ZECD_REGTEST_NU8_HEIGHT` for the whole
 //! process (zecd reads it at startup, and the node config is written from it), and because it
 //! needs a node that knows NU8 (zebrad >= 8.0.0-rc.0, zakura >= 1.10.0; the tier's pins are
-//! zebrad 8.0.0 and zakurad 1.10.1): `regtest.yml` runs it on both node legs.
+//! zebrad 8.0.1 and zakurad 1.10.2): `regtest.yml` runs it on both node legs.
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};

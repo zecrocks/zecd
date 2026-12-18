@@ -36,11 +36,11 @@ on:
   workflow_dispatch:
     inputs:
       zebra-image:
-        description: "zfnd/zebra image tag to test against (e.g. 8.0.0, latest)"
+        description: "zfnd/zebra image tag to test against (e.g. 8.0.1, latest)"
         required: false
         default: ""
       zakura-image:
-        description: "zakuracore/zakura image tag to test against (e.g. 1.10.1, latest)"
+        description: "zakuracore/zakura image tag to test against (e.g. 1.10.2, latest)"
         required: false
         default: ""
       stress:
@@ -94,8 +94,8 @@ on:
 # and a manual dispatch can name any tag. Bumping a node = changing its one value here (the harness
 # drives the node purely over JSON-RPC, so nothing else needs to move in lockstep).
 #
-# Both pins follow NU8 on mainnet (block 3,685,000): zebra 8.0.0 is the first zebra release that
-# schedules it there, and zakura 1.10.1 the current release of the line that does (1.10.0; the
+# Both pins follow NU8 on mainnet (block 3,685,000): zebra 8.0.1 and zakura 1.10.2 are the current
+# releases of the lines that first scheduled it there (zebra 8.0.0, zakura 1.10.0; the
 # harness drives either over JSON-RPC alone). A node that never adopted NU8 is refused from that
 # height, so these are the nodes an operator runs from then on. Neither needs Sprout verification
 # here: a regtest chain has no JoinSplits. The regtest chain activates NU7 too
@@ -109,8 +109,8 @@ on:
 # second line of defence.) NB `ZEBRAD_*`/`ZAKURAD_*` (with the trailing D) are safe - the prefix
 # match requires the underscore right after `ZEBRA`/`ZAKURA`.
 env:
-  ZEBRAD_IMAGE_PINNED: "8.0.0"
-  ZAKURAD_IMAGE_PINNED: "1.10.1"
+  ZEBRAD_IMAGE_PINNED: "8.0.1"
+  ZAKURAD_IMAGE_PINNED: "1.10.2"
   # The regtest NU7 activation height: above NU6.3's 8 and a multiple of 3, as ZIP 259 requires
   # of every NU7 activation height. Passed to each step that starts a regtest stack as
   # ZECD_REGTEST_NU7_HEIGHT, and part of the chain-snapshot cache key. Named without the `ZECD_`
@@ -460,7 +460,7 @@ jobs:
           ZECD_STRESS_NOTE_COUNT: ${{ inputs.stress-note-count }}
           # The shielded-coinbase e2e needs a zebrad whose block template builds valid shielded
           # coinbase (zebra >= 6.0.0; 5.0.0's Orchard coinbase proof fails its own validation),
-          # and self-skips otherwise. The pinned image (8.0.0) and `latest` both have the
+          # and self-skips otherwise. The pinned image (8.0.1) and `latest` both have the
           # capability, so a skip is a failure everywhere except a manual dispatch that names a
           # custom (possibly older) image - guards against the test silently never running. Both
           # node legs run the coinbase suite, and zakura inherits zebra's template code, so the
