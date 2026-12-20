@@ -1140,10 +1140,11 @@ fn block_transparent_outputs(block: &Block, height: u32) -> Vec<crate::chain::Tr
         // Tag each coinbase output with its full parsed transaction (shared via one `Arc` per
         // block): the sync engine must store the tx itself for a matched coinbase receive, so
         // `zcash_client_sqlite` records `tx_index = 0` - the signal its coinbase-maturity and
-        // `CoinbaseFilter` SQL keys on (see `TransparentUtxo::coinbase_tx`).
-        let coinbase_tx = bundle
-            .is_coinbase()
-            .then(|| std::sync::Arc::new(tx.clone()));
+        // `CoinbaseFilter` SQL keys on (see `TransparentUtxo::coinbase_tx`). Ask the
+        // transaction, not its transparent bundle: a v7 coinbase (every mainnet coinbase from
+        // NU8) carries a coinbase bundle and no coinbase input, so its transparent bundle has
+        // an empty `vin` and `Bundle::is_coinbase` is false.
+        let coinbase_tx = tx.is_coinbase().then(|| std::sync::Arc::new(tx.clone()));
         for (index, txout) in bundle.vout.iter().enumerate() {
             out.push(crate::chain::TransparentUtxo {
                 txid,
@@ -1162,15 +1163,15 @@ fn block_transparent_outputs(block: &Block, height: u32) -> Vec<crate::chain::Tr
 /// Every transparent input in `block`, as [`TransparentSpend`] candidates for the wallet's
 /// unspent-outpoint matcher. Free, like the output harvest above: the block is already parsed.
 ///
-/// Coinbase transactions are skipped - their single input is the null prevout, which spends
-/// nothing and can never match a wallet outpoint.
+/// Coinbase transactions are skipped - their single input is the null prevout (a v7 coinbase
+/// has none), which spends nothing and can never match a wallet outpoint.
 fn block_transparent_spends(block: &Block, height: u32) -> Vec<crate::chain::TransparentSpend> {
     let mut out = Vec::new();
     for tx in block.vtx() {
         let Some(bundle) = tx.transparent_bundle() else {
             continue;
         };
-        if bundle.is_coinbase() {
+        if tx.is_coinbase() {
             continue;
         }
         let spending_txid = tx.txid();
@@ -2351,6 +2352,42 @@ mod tests {
         }
 
         assert!(stream.next().await.unwrap().is_none(), "range exhausted");
+    }
+
+    /// Real mainnet block 3,697,000 (after NU8 at 3,685,000): its lone transaction is a v7
+    /// coinbase, which has a coinbase bundle in place of the null-prevout input, so the
+    /// transparent bundle's `vin` is empty and `Bundle::is_coinbase` is false. Its outputs must
+    /// still be tagged as coinbase with the transaction attached, or a matched receive is
+    /// stored bare: offered for spending while immature, invisible to `z_shieldcoinbase`.
+    /// Ground truth (block explorer): hash
+    /// `0000000001117ad05875b1575da9db638f833abc4ba5130d610f300100003b6b`, coinbase txid
+    /// `2bd7bd1c968ed6e756f7bff47301b62ec639985da4747351d6b0a38bab2f1a2c`.
+    #[test]
+    fn a_v7_coinbase_is_tagged_as_coinbase() {
+        let raw = hex::decode(include_str!("testdata/block_mainnet_3697000.hex").trim()).unwrap();
+        let block = Block::read(&raw[..], &ZNetwork::Main).expect("parse NU8 block");
+        assert_eq!(block.claimed_height(), BlockHeight::from_u32(3_697_000));
+        let coinbase = &block.vtx()[0];
+        assert_eq!(
+            &coinbase.txid().as_ref()[..],
+            &internal("2bd7bd1c968ed6e756f7bff47301b62ec639985da4747351d6b0a38bab2f1a2c")[..]
+        );
+        let bundle = coinbase
+            .transparent_bundle()
+            .expect("the miner reward is a transparent output");
+        assert!(
+            bundle.vin.is_empty() && !bundle.is_coinbase(),
+            "a v7 coinbase has no coinbase input (the case this test guards)"
+        );
+
+        let outputs = block_transparent_outputs(&block, 3_697_000);
+        assert!(!outputs.is_empty());
+        for u in &outputs {
+            assert!(u.coinbase, "a v7 coinbase output is a coinbase output");
+            let tx = u.coinbase_tx.as_ref().expect("tagged with its transaction");
+            assert!(tx.is_coinbase());
+        }
+        assert!(block_transparent_spends(&block, 3_697_000).is_empty());
     }
 
     /// A node serving the wrong block for a requested height (or garbage) must fail the
