@@ -40,6 +40,10 @@
 //! exists are below its birthday and invisible - the coinbase set the assertions key on stays
 //! exactly the blocks mined after startup.
 //!
+//! The transparent test runs with NU8 active from [`NU8_HEIGHT`] (its birthday) on the node
+//! legs, so the coinbases it counts are v7 transactions (a ZIP 248 coinbase bundle, no
+//! null-prevout input); the shielded test stays pre-NU8. The light-mode leg runs both pre-NU8.
+//!
 //! Neither test needs the funding wallet: the node's own `generate` mines straight
 //! to zecd. Runs against whichever node `ZECD_REGTEST_NODE` selects; skips cleanly unless that
 //! node's binary variable (`ZEBRAD_BIN` / `ZAKURAD_BIN`) is set.
@@ -48,9 +52,45 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use zecd_regtest_harness::{
-    attach_backend, derive_address_offline, pick_port, resolve_node_bin, Zebrad, Zecd, ZecdConfig,
-    SEED_MINER_ADDRESS,
+    attach_backend, derive_address_offline, pick_port, resolve_node_bin, zecd_backend_is_lwd,
+    Zebrad, Zecd, ZecdConfig, SEED_MINER_ADDRESS,
 };
+
+/// NU8 activation for the transparent test, which is also its birthday: every coinbase the
+/// assertions count is a v7 transaction, whose ZIP 248 coinbase bundle has no null-prevout
+/// input. That is the coinbase mainnet mines from block 3,685,000, and the shape the zebra
+/// backend once read as an ordinary transaction. A multiple of 3 above the tier's NU7 (12).
+const NU8_HEIGHT: u32 = 15;
+/// The tier's NU6.3 and NU7, set here only when the environment leaves them unset (a local run).
+const DEFAULT_NU63_HEIGHT: u32 = 8;
+const DEFAULT_NU7_HEIGHT: u32 = 12;
+
+/// Serializes the two tests: the transparent one sets `ZECD_REGTEST_NU8_HEIGHT` for the
+/// process (the node config is written from it and zecd inherits it), which the shielded one
+/// must not see. CI runs the binary single-threaded anyway; this keeps a local run honest.
+static CHAIN_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Removes `ZECD_REGTEST_NU8_HEIGHT` again when the transparent test ends, panics included.
+struct Nu8Env;
+
+impl Nu8Env {
+    fn set() -> Nu8Env {
+        if std::env::var_os("ZECD_REGTEST_NU63_HEIGHT").is_none() {
+            std::env::set_var("ZECD_REGTEST_NU63_HEIGHT", DEFAULT_NU63_HEIGHT.to_string());
+        }
+        if std::env::var_os("ZECD_REGTEST_NU7_HEIGHT").is_none() {
+            std::env::set_var("ZECD_REGTEST_NU7_HEIGHT", DEFAULT_NU7_HEIGHT.to_string());
+        }
+        std::env::set_var("ZECD_REGTEST_NU8_HEIGHT", NU8_HEIGHT.to_string());
+        Nu8Env
+    }
+}
+
+impl Drop for Nu8Env {
+    fn drop(&mut self) {
+        std::env::remove_var("ZECD_REGTEST_NU8_HEIGHT");
+    }
+}
 
 /// The wallet under test is restored from a known phrase so its miner address can be derived
 /// before the daemon exists (see the module docs). This is the repo's committed throwaway testnet
@@ -69,6 +109,10 @@ const SEED_BLOCKS: u32 = 2;
 /// (At `SEED_BLOCKS` the last seed block is scanned too, which showed up as one coinbase more
 /// than the assertions expect.)
 const BIRTHDAY: u32 = SEED_BLOCKS + 1;
+
+/// The transparent test's seed blocks: up to just below [`NU8_HEIGHT`], so its birthday is the
+/// activation height and every coinbase it counts is mined under NU8 (on the node legs).
+const TRANSPARENT_SEED_BLOCKS: u32 = NU8_HEIGHT - 1;
 
 /// Coinbases mined to zecd before the maturity/aging phase (the deterministic assertion set).
 const ZECD_COINBASES: u64 = 8;
@@ -190,6 +234,10 @@ async fn regtest_transparent_coinbase_shield_and_spend() {
         );
         return;
     };
+    let _serial = CHAIN_ENV.lock().await;
+    // Before anything spawns: the node and zecd read it at startup. Node legs only: light mode
+    // stays pre-NU8, as `regtest_nu8_crossing` does.
+    let nu8 = (!zecd_backend_is_lwd()).then(Nu8Env::set);
 
     // 1. zecd's addresses, derived offline before anything runs (see the module docs). Index 0 is
     //    the miner address: librustzcash exposes it at account creation, so the wallet credits
@@ -205,7 +253,7 @@ async fn regtest_transparent_coinbase_shield_and_spend() {
         .await
         .expect("start zebrad");
     zebrad
-        .generate_blocks(SEED_BLOCKS)
+        .generate_blocks(TRANSPARENT_SEED_BLOCKS)
         .await
         .expect("seed the chain");
 
@@ -218,7 +266,7 @@ async fn regtest_transparent_coinbase_shield_and_spend() {
     cfg.transparent = true;
     cfg.privacy_policy = Some("AllowFullyTransparent".to_string());
     cfg.restore_mnemonic = Some(COINBASE_MNEMONIC.to_string());
-    cfg.birthday = Some(BIRTHDAY);
+    cfg.birthday = Some(TRANSPARENT_SEED_BLOCKS + 1);
     // On the zecd-lwd leg the wallet runs in light mode. That is the leg that matters for the
     // maturity ladder: lightwalletd's compact transaction carries no coinbase transaction, so
     // the coinbase marker (`tx_index = 0`) is recorded only because the sync engine fetches the
@@ -390,6 +438,19 @@ async fn regtest_transparent_coinbase_shield_and_spend() {
             "a coinbase UTXO carries generated:true: {e}"
         );
         assert_eq!(e["address"].as_str(), Some(taddr.as_str()));
+    }
+    // On a node leg they are v7 coinbases (NU8 is active from the birthday), so this ladder runs
+    // on the coinbase shape mainnet mines today.
+    if nu8.is_some() {
+        let newest = entries
+            .iter()
+            .min_by_key(|e| e["confirmations"].as_i64().expect("confirmations"))
+            .expect("a coinbase");
+        let cb = zebrad
+            .rpc("getrawtransaction", json!([newest["txid"], 1]))
+            .await
+            .expect("getrawtransaction on a coinbase");
+        assert_eq!(cb["version"], json!(7), "a v7 (NU8) coinbase: {cb}");
     }
     let coinbase_total: f64 = entries
         .iter()
@@ -617,6 +678,7 @@ async fn regtest_shielded_coinbase_receive_and_spend() {
         );
         return;
     };
+    let _serial = CHAIN_ENV.lock().await;
     let require = std::env::var("ZECD_REGTEST_REQUIRE_SHIELDED_COINBASE").is_ok();
 
     // 1. zecd's unified address, derived offline before anything runs, so zebra can mine ZIP-213

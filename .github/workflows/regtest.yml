@@ -101,7 +101,8 @@ on:
 # here: a regtest chain has no JoinSplits. The regtest chain activates NU7 too
 # (REGTEST_NU7_HEIGHT below), so every PR runs against the consensus rules, config validation and
 # RPC surface the network now requires; NU8 is activated only by `regtest_nu8_crossing`, which
-# sets its own height (the pinned funder predates NU8 and pays only before it).
+# sets its own height (the pinned funder predates NU8 and pays only before it), and by
+# `regtest_coinbase`'s funder-free transparent test on the node legs, which mines v7 coinbases.
 #
 # IMPORTANT: no workflow env var may start with `ZEBRA_` or `ZAKURA_` - zebrad/zakurad parse
 # such-prefixed environment variables as config overrides and exit with "unknown field" on ones
