@@ -12,13 +12,23 @@ expected Bitcoin Core codes.
 Usage:  python3 scripts/conformance.py [--url http://127.0.0.1:18232/] [--user u] [--password p]
                                        [--passphrase <wallet passphrase>]
                                        [--target-file /path/to/private-target.json]
+                                       [--target-only]
 
 `--passphrase`: the wallet passphrase, when the wallet under test is encrypted. Enables the
 full encryption state machine (lock/unlock/passphrase-change round-trips); the wallet is left
-as it was found (same passphrase, unlocked).
+as it was found (same passphrase, unlocked). It cannot be combined with `--target-only`.
 `--target-file`: optional private JSON fixture for wallet-specific acceptance checks: target
 metadata, txcount/legacy counts, exact delta arithmetic, and legacy omission. No target values
-are stored in this script.
+are stored in this script. `--target-file` alone continues to run the full conformance suite,
+which may create addresses and start send/wallet-state operations and is only for synthetic
+funded test wallets.
+`--target-only`: requires `--target-file` and runs only the read-only `z_listactivity` /
+`z_listtransactions` target reconciliation and snapshot/balance checks. It uses only the RPC
+allowlist `getwalletinfo`, `getblockchaininfo`, `getblockcount`, `getbestblockhash`,
+`getbalances`, `z_listactivity`, and `z_listtransactions`; it never creates addresses, sends,
+unlocks wallets, or runs unrelated conformance sections. Exit status is 0 for a passing
+target-only review, 1 for a failed target-only review (no unrelated checks run), and 2 for
+usage or fixture errors.
 """
 import argparse
 import base64
@@ -179,9 +189,57 @@ FORBIDDEN_ACTIVITY_KEYS = {
     "rpcpassword",
 }
 
+TARGET_ONLY_RPC_METHODS = frozenset({
+    "getwalletinfo",
+    "getblockchaininfo",
+    "getblockcount",
+    "getbestblockhash",
+    "getbalances",
+    "z_listactivity",
+    "z_listtransactions",
+})
+TARGET_ONLY_ACTIVITY_PAGE_SIZE = 500
+TARGET_ONLY_LEGACY_PAGE_SIZE = 500
+TARGET_ONLY_PAGINATION_LIMIT = 1_000_000
+ZAT_PER_ZEC = decimal.Decimal("100000000")
+
+
+class DisallowedRPCError(RuntimeError):
+    """Raised before any transport call when target-only mode tries an RPC outside the allowlist."""
+
+
+class TargetOnlyCheckError(RuntimeError):
+    """A safe, scalar-only target-only failure (never contains activity records or credentials)."""
+
+
+class TargetOnlyRPC:
+    """Transport wrapper enforcing the documented read-only RPC allowlist."""
+
+    ALLOWED_METHODS = TARGET_ONLY_RPC_METHODS
+
+    def __init__(self, transport):
+        self._transport = transport
+
+    def call(self, method, *params):
+        if method not in TARGET_ONLY_RPC_METHODS:
+            raise DisallowedRPCError(
+                f"RPC method not allowed in --target-only mode: {method}"
+            )
+        return self._transport.call(method, *params)
+
+    def batch(self, calls):
+        raise DisallowedRPCError("batch RPC is not allowed in --target-only mode")
+
 
 def _exact_int(value):
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _safe_detail(value, repr_style=False):
+    """Render scalar metadata only; never a whole record or container."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return repr(value) if repr_style else str(value)
+    return f"<{type(value).__name__}>"
 
 
 def _normalized_key(key):
@@ -260,7 +318,8 @@ def run_target_acceptance_checks(ck, fixture, act, act_ids, txcount, legacy_entr
         ck(
             f"target {rpc_key} matches fixture",
             ok,
-            f"actual={actual!r} expected={expected!r}" if not ok else "",
+            f"actual={_safe_detail(actual, True)} "
+            f"expected={_safe_detail(expected, True)}" if not ok else "",
         )
 
     activity_unique = set(act_ids)
@@ -308,7 +367,8 @@ def run_target_acceptance_checks(ck, fixture, act, act_ids, txcount, legacy_entr
     delta = target.get("accountBalanceDeltaZat")
     fee = target.get("feePaidZat")
     if not _exact_int(delta):
-        ck("target accountBalanceDeltaZat is exact integer", False, f"actual={delta!r}")
+        ck("target accountBalanceDeltaZat is exact integer", False,
+           f"actual={_safe_detail(delta, True)}")
         return
     balance_total = legacy_net + delta
     residual = balance_total - fixture["balance_total_zat"]
@@ -333,16 +393,387 @@ def run_target_acceptance_checks(ck, fixture, act, act_ids, txcount, legacy_entr
     )
 
 
-def main() -> int:
+def check_z_listactivity_records(ck, act, txcount):
+    """Check one complete z_listactivity response and return its txid list."""
+    ck("z_listactivity is list", isinstance(act, list))
+    if not isinstance(act, list):
+        return []
+    act_ids = [a.get("txid") for a in act if isinstance(a, dict)]
+    ck("z_listactivity txids are unique", len(act_ids) == len(set(act_ids)),
+       (len(act_ids), len(set(act_ids))))
+    ck("z_listactivity covers wallet txcount",
+       isinstance(txcount, int) and len(act) == txcount, (len(act), txcount))
+    for a in act:
+        for f in ("txid", "status", "confirmations", "time", "timereceived",
+                  "walletconflicts", "accountBalanceDeltaZat", "totalSpentZat",
+                  "totalReceivedZat", "hasChange", "isShielding",
+                  "visibleOutputCount", "outputs"):
+            ck(f"z_listactivity entry has {f}", f in a)
+        ck("z_listactivity status valid",
+           a.get("status") in ("mined", "waiting", "expired"),
+           _safe_detail(a.get("status")))
+        ck("z_listactivity isShielding is bool",
+           isinstance(a.get("isShielding"), bool),
+           _safe_detail(a.get("isShielding")))
+        ck("z_listactivity integer amounts",
+           all(isinstance(a.get(f), int) and not isinstance(a.get(f), bool)
+               for f in ("accountBalanceDeltaZat", "totalSpentZat",
+                         "totalReceivedZat", "visibleOutputCount")))
+        ck("z_listactivity delta arithmetic",
+           a["accountBalanceDeltaZat"] == a["totalReceivedZat"] - a["totalSpentZat"])
+        if "feePaidZat" in a:
+            ck("z_listactivity feePaidZat int",
+               isinstance(a["feePaidZat"], int) and a["feePaidZat"] >= 0)
+        if a.get("status") == "expired":
+            ck("z_listactivity expired confirmation -1",
+               a.get("confirmations") == -1)
+        elif a.get("status") == "waiting":
+            ck("z_listactivity waiting confirmation 0",
+               a.get("confirmations") == 0)
+        ck("z_listactivity outputs is list", isinstance(a.get("outputs"), list))
+        for o in a.get("outputs", []):
+            for f in ("pool", "outindex", "valueZat", "fromWallet", "toWallet",
+                      "isChange", "recipientKeyScope", "isInternal",
+                      "visibleInHistory"):
+                ck(f"z_listactivity output has {f}", f in o)
+            ck("z_listactivity output pool valid",
+               o.get("pool") in ("transparent", "sapling", "orchard", "ironwood"),
+               _safe_detail(o.get("pool")))
+            ck("z_listactivity output valueZat nonnegative int",
+               isinstance(o.get("valueZat"), int) and o["valueZat"] >= 0)
+            ck("z_listactivity output key scope valid",
+               o.get("recipientKeyScope") in (None, -1, 0, 1, 2),
+               _safe_detail(o.get("recipientKeyScope")))
+        ck("z_listactivity visibleOutputCount matches outputs",
+           a.get("visibleOutputCount") ==
+           sum(1 for o in a.get("outputs", []) if o.get("visibleInHistory")))
+        ck("z_listactivity omits memos",
+           "memo" not in a and "memoStr" not in a and
+           all("memo" not in o and "memoStr" not in o for o in a.get("outputs", [])))
+    forbidden = find_forbidden_keys(act)
+    ck("z_listactivity has no forbidden memo/key material fields",
+       not forbidden, ",".join(forbidden))
+    return act_ids
+
+
+def check_z_listactivity_legacy_relation(ck, act, act_ids, legacy_ids):
+    """Check that legacy per-output history stays a subset of transaction activity."""
+    ck("z_listactivity covers every legacy txid", legacy_ids <= set(act_ids),
+       f"missing={len(legacy_ids - set(act_ids))}")
+    invisible_ids = {
+        a.get("txid") for a in act
+        if isinstance(a, dict) and a.get("visibleOutputCount") == 0
+    }
+    ck("legacy history omits zero-visible-output transactions",
+       not (invisible_ids & legacy_ids),
+       f"overlap={len(invisible_ids & legacy_ids)}")
+
+
+def check_z_listactivity_pagination(ck, rpc, act_ids):
+    """Check deterministic transaction-level pagination and argument validation."""
+    for page_size in (2, 3):
+        pages = []
+        from_i = 0
+        while True:
+            chunk = rpc.call("z_listactivity", page_size, from_i)
+            if not chunk:
+                break
+            ck(f"z_listactivity count={page_size} page respects count",
+               len(chunk) <= page_size, len(chunk))
+            pages.append(chunk)
+            from_i += page_size
+            if from_i > 1_000_000:
+                ck("z_listactivity pagination terminates", False)
+                break
+        paged = [a for chunk in reversed(pages) for a in chunk]
+        ck(f"z_listactivity count={page_size} pagination reconstructs unpaged activity",
+           [a.get("txid") for a in paged] == act_ids,
+           f"paged={len(paged)} unpaged={len(act_ids)}")
+    ck("z_listactivity count=0 is empty", rpc.call("z_listactivity", 0) == [])
+    tip = rpc.call("getblockcount")
+    future = rpc.call("z_listactivity", 100, 0, False, tip + 1_000_000, tip + 1_000_001)
+    ck("z_listactivity future-only range is empty", future == [], len(future))
+    for bad_args, want in [
+        ((-1,), -8),
+        ((10, 0, False, 50, 10), -8),
+        ((10, 0, False, -1), -8),
+        ((10, 0, False, None, None, -1), -8),
+        ((10, 0, "yes"), -3),
+        ((10, 0, False, "soon"), -3),
+        ((10, 0, False, None, None, 1, 99), -1),
+    ]:
+        try:
+            rpc.call("z_listactivity", *bad_args)
+            ck(f"z_listactivity {bad_args} raises", False)
+        except JSONRPCException as e:
+            ck(f"z_listactivity {bad_args} -> {want}", e.code == want, e.code)
+
+
+def _decimal_to_zat(value):
+    """Convert an exact wallet Decimal ZEC value to integer zatoshis, or None."""
+    if not isinstance(value, decimal.Decimal) or not value.is_finite():
+        return None
+    scaled = value * ZAT_PER_ZEC
+    if scaled != scaled.to_integral_value():
+        return None
+    zat = int(scaled)
+    return zat if zat >= 0 else None
+
+
+def _target_snapshot_signature(snapshot):
+    """Extract only stable, scalar metadata from a read-only target snapshot."""
+    if not isinstance(snapshot, dict):
+        snapshot = {}
+    bci = snapshot.get("blockchain") if isinstance(snapshot.get("blockchain"), dict) else {}
+    wi = snapshot.get("wallet") if isinstance(snapshot.get("wallet"), dict) else {}
+    gb = snapshot.get("balances") if isinstance(snapshot.get("balances"), dict) else {}
+    mine = gb.get("mine") if isinstance(gb.get("mine"), dict) else {}
+    return {
+        "blocks": bci.get("blocks"),
+        "bestblockhash": bci.get("bestblockhash"),
+        "count": snapshot.get("count"),
+        "best": snapshot.get("best"),
+        "txcount": wi.get("txcount"),
+        "walletname": wi.get("walletname"),
+        "scanning": wi.get("scanning"),
+        "trusted": _decimal_to_zat(mine.get("trusted")),
+        "untrusted_pending": _decimal_to_zat(mine.get("untrusted_pending")),
+        "immature": _decimal_to_zat(mine.get("immature")),
+    }
+
+
+def _capture_target_snapshot(rpc):
+    """Read the allowlisted chain/wallet/balance snapshot exactly once."""
+    return {
+        "blockchain": rpc.call("getblockchaininfo"),
+        "count": rpc.call("getblockcount"),
+        "best": rpc.call("getbestblockhash"),
+        "wallet": rpc.call("getwalletinfo"),
+        "balances": rpc.call("getbalances"),
+    }
+
+
+def _validate_target_snapshot(ck, snapshot, fixture):
+    """Validate and normalize the starting read-only target snapshot."""
+    bci = snapshot.get("blockchain")
+    ck("target-only getblockchaininfo is object", isinstance(bci, dict))
+    bci_obj = bci if isinstance(bci, dict) else {}
+    ck("target-only chain is main/test/regtest",
+       bci_obj.get("chain") in ("main", "test", "regtest"))
+    blocks = bci_obj.get("blocks")
+    ck("target-only getblockchaininfo blocks is nonnegative int",
+       _exact_int(blocks) and blocks >= 0,
+       f"blocks={_safe_detail(blocks, True)}")
+    chain_best = bci_obj.get("bestblockhash")
+    ck("target-only getblockchaininfo bestblockhash is 64-hex string",
+       isinstance(chain_best, str) and len(chain_best) == 64)
+    count = snapshot.get("count")
+    ck("target-only getblockcount is nonnegative int",
+       _exact_int(count) and count >= 0,
+       f"count={_safe_detail(count, True)}")
+    chain_count_ok = _exact_int(count) and count == blocks
+    ck("target-only getblockcount matches getblockchaininfo.blocks",
+       chain_count_ok,
+       f"field=blocks actual={_safe_detail(count, True)} "
+       f"expected={_safe_detail(blocks, True)}")
+    best = snapshot.get("best")
+    ck("target-only getbestblockhash is 64-hex string",
+       isinstance(best, str) and len(best) == 64)
+    chain_hash_ok = isinstance(best, str) and best == chain_best
+    ck("target-only getbestblockhash matches getblockchaininfo.bestblockhash",
+       chain_hash_ok, "field=bestblockhash")
+
+    wi = snapshot.get("wallet")
+    ck("target-only getwalletinfo is object", isinstance(wi, dict))
+    wi_obj = wi if isinstance(wi, dict) else {}
+    txcount = wi_obj.get("txcount")
+    ck("target-only getwalletinfo txcount is nonnegative int",
+       _exact_int(txcount) and txcount >= 0,
+       f"txcount={_safe_detail(txcount, True)}")
+    wallet_ok = True
+    if isinstance(fixture.get("wallet"), str):
+        actual_walletname = wi_obj.get("walletname")
+        wallet_ok = isinstance(actual_walletname, str) and actual_walletname == fixture["wallet"]
+        ck("target-only selected wallet matches fixture wallet",
+           wallet_ok, "field=walletname")
+    elif "walletname" in wi_obj:
+        ck("target-only getwalletinfo walletname is non-empty string",
+           isinstance(wi_obj["walletname"], str) and bool(wi_obj["walletname"]))
+    if "balance" in wi_obj:
+        wi_balance = _decimal_to_zat(wi_obj["balance"])
+        ck("target-only getwalletinfo balance is exact Decimal zatoshis",
+           wi_balance is not None, "field=balance" if wi_balance is None else "")
+
+    gb = snapshot.get("balances")
+    ck("target-only getbalances is object", isinstance(gb, dict))
+    gb_obj = gb if isinstance(gb, dict) else {}
+    mine = gb_obj.get("mine")
+    ck("target-only getbalances.mine is object", isinstance(mine, dict))
+    mine_obj = mine if isinstance(mine, dict) else {}
+    bucket_zat = {}
+    for field in ("trusted", "untrusted_pending", "immature"):
+        value = mine_obj.get(field)
+        zat = _decimal_to_zat(value)
+        ck(f"target-only getbalances.mine.{field} is exact Decimal zatoshis",
+           zat is not None,
+           "" if zat is not None else
+           f"field=getbalances.mine.{field} type={type(value).__name__}")
+        bucket_zat[field] = zat
+    if "coinbase" in mine_obj:
+        coinbase_zat = _decimal_to_zat(mine_obj["coinbase"])
+        ck("target-only getbalances.mine.coinbase is exact Decimal zatoshis",
+           coinbase_zat is not None,
+           "" if coinbase_zat is not None else "field=getbalances.mine.coinbase")
+    trusted = bucket_zat["trusted"]
+    ck("target-only trusted balance matches fixture balance_total_zat",
+       trusted is not None and trusted == fixture["balance_total_zat"],
+       f"field=balance_total_zat actual={_safe_detail(trusted, True)} "
+       f"expected={_safe_detail(fixture['balance_total_zat'], True)}")
+    if trusted is not None and "balance" in wi_obj:
+        wi_balance = _decimal_to_zat(wi_obj["balance"])
+        if wi_balance is not None:
+            ck("target-only getwalletinfo balance matches getbalances.mine.trusted",
+               wi_balance == trusted, "field=balance")
+    valid = (
+        isinstance(bci, dict)
+        and isinstance(wi, dict)
+        and isinstance(gb, dict)
+        and isinstance(gb.get("mine"), dict)
+        and bci_obj.get("chain") in ("main", "test", "regtest")
+        and _exact_int(blocks) and blocks >= 0
+        and _exact_int(count) and count >= 0
+        and chain_count_ok
+        and isinstance(chain_best, str) and len(chain_best) == 64
+        and isinstance(best, str) and len(best) == 64
+        and chain_hash_ok
+        and _exact_int(txcount) and txcount >= 0
+        and wallet_ok
+        and all(bucket_zat[f] is not None for f in bucket_zat)
+    )
+    if not valid:
+        return None
+    return {
+        "blocks": blocks,
+        "bestblockhash": chain_best,
+        "count": count,
+        "best": best,
+        "txcount": txcount,
+        "trusted": trusted,
+        "untrusted_pending": bucket_zat["untrusted_pending"],
+        "immature": bucket_zat["immature"],
+        "walletname": wi_obj.get("walletname"),
+        "scanning": wi_obj.get("scanning"),
+    }
+
+
+def _fetch_target_pages(rpc, method, page_size, fixed_args):
+    """Fetch a complete oldest-first list using only an allowlisted read-only method."""
+    pages = []
+    from_i = 0
+    while True:
+        chunk = rpc.call(method, page_size, from_i, *fixed_args)
+        if not isinstance(chunk, list):
+            raise TargetOnlyCheckError(
+                f"field={method}.page from={from_i} is not a list"
+            )
+        if len(chunk) > page_size:
+            raise TargetOnlyCheckError(
+                f"field={method}.page from={from_i} rows={len(chunk)} "
+                f"count={page_size}"
+            )
+        if not chunk:
+            break
+        pages.append(chunk)
+        from_i += page_size
+        if from_i > TARGET_ONLY_PAGINATION_LIMIT:
+            raise TargetOnlyCheckError(
+                f"field={method}.pagination from={from_i} limit="
+                f"{TARGET_ONLY_PAGINATION_LIMIT}"
+            )
+    return [entry for page in reversed(pages) for entry in page]
+
+
+def _safe_target_error(exc):
+    if isinstance(exc, DisallowedRPCError):
+        return str(exc)
+    if isinstance(exc, JSONRPCException):
+        return f"rpc_code={getattr(exc, 'code', None)!r}"
+    if isinstance(exc, TargetOnlyCheckError):
+        return str(exc)
+    return f"error_type={type(exc).__name__}"
+
+
+def run_target_only_mode(rpc, fixture, ck):
+    """Run only read-only snapshot/target reconciliation checks, without retries."""
+    try:
+        start_raw = _capture_target_snapshot(rpc)
+        start = _validate_target_snapshot(ck, start_raw, fixture)
+        if start is None:
+            return
+        start_sig = _target_snapshot_signature(start_raw)
+        act = _fetch_target_pages(
+            rpc, "z_listactivity", TARGET_ONLY_ACTIVITY_PAGE_SIZE,
+            (False, None, None, None),
+        )
+        act_ids = check_z_listactivity_records(ck, act, start["txcount"])
+        legacy_entries = _fetch_target_pages(
+            rpc, "z_listtransactions", TARGET_ONLY_LEGACY_PAGE_SIZE,
+            (False, None, None),
+        )
+        legacy_ids = {
+            entry.get("txid") for entry in legacy_entries
+            if isinstance(entry, dict)
+        }
+        check_z_listactivity_legacy_relation(ck, act, act_ids, legacy_ids)
+        check_z_listactivity_pagination(ck, rpc, act_ids)
+        run_target_acceptance_checks(
+            ck, fixture, act, act_ids, start["txcount"],
+            legacy_entries, legacy_ids,
+        )
+        end_raw = _capture_target_snapshot(rpc)
+        end_sig = _target_snapshot_signature(end_raw)
+        ck("target-only chain snapshot stayed stable",
+           (start_sig["blocks"], start_sig["bestblockhash"],
+            start_sig["count"], start_sig["best"]) ==
+           (end_sig["blocks"], end_sig["bestblockhash"],
+            end_sig["count"], end_sig["best"]),
+           "fields=blocks,bestblockhash,getblockcount,getbestblockhash")
+        ck("target-only wallet txcount stayed stable",
+           start_sig["txcount"] == end_sig["txcount"],
+           f"field=txcount start={_safe_detail(start_sig['txcount'], True)} "
+           f"end={_safe_detail(end_sig['txcount'], True)}")
+        ck("target-only balance snapshot stayed stable",
+           (start_sig["trusted"], start_sig["untrusted_pending"],
+            start_sig["immature"]) ==
+           (end_sig["trusted"], end_sig["untrusted_pending"],
+            end_sig["immature"]),
+           "fields=getbalances.mine.trusted,untrusted_pending,immature")
+        ck("target-only wallet state stayed stable",
+           (start_sig["walletname"], start_sig["scanning"]) ==
+           (end_sig["walletname"], end_sig["scanning"]),
+           "fields=getwalletinfo.walletname,scanning")
+    except Exception as e:
+        ck("target-only read-only checks completed without RPC/data error",
+           False, _safe_target_error(e))
+
+
+def main(argv=None, rpc_factory=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:18232/")
     ap.add_argument("--user", default="u")
     ap.add_argument("--password", default="p")
-    ap.add_argument("--passphrase", default="",
-                    help="wallet passphrase (enables the encrypted-wallet state-machine checks)")
+    ap.add_argument("--passphrase", default=None,
+                    help="wallet passphrase (enables encrypted-wallet checks; forbidden with --target-only)")
     ap.add_argument("--target-file", default="",
                     help="optional private JSON fixture for wallet-specific target acceptance checks")
-    args = ap.parse_args()
+    ap.add_argument("--target-only", action="store_true",
+                    help="run only read-only target reconciliation checks (requires --target-file)")
+    args = ap.parse_args(argv)
+    if args.target_only:
+        if args.passphrase is not None:
+            ap.error("--target-only cannot be combined with --passphrase")
+        if not args.target_file:
+            ap.error("--target-only requires --target-file")
     target_fixture = None
     if args.target_file:
         try:
@@ -350,7 +781,6 @@ def main() -> int:
         except (OSError, ValueError, json.JSONDecodeError) as e:
             print(f"invalid target fixture: {e}", file=sys.stderr)
             return 2
-    rpc = AuthServiceProxy(args.url, args.user, args.password)
 
     passed = failed = 0
 
@@ -363,6 +793,22 @@ def main() -> int:
             failed += 1
             print(f"  FAIL {name} {detail}")
 
+    factory = rpc_factory if rpc_factory is not None else AuthServiceProxy
+    if args.target_only:
+        try:
+            rpc_raw = factory(args.url, args.user, args.password)
+            run_target_only_mode(TargetOnlyRPC(rpc_raw), target_fixture, ck)
+        except Exception as e:
+            ck("target-only read-only checks completed without RPC/data error",
+               False, _safe_target_error(e))
+        print(f"\nTARGET-ONLY: {passed} passed, {failed} failed")
+        if failed:
+            print("TARGET-ONLY: REVIEW REQUIRED; no other conformance checks were run")
+            return 1
+        print("TARGET-ONLY: PASS; no other conformance checks were run")
+        return 0
+
+    rpc = factory(args.url, args.user, args.password)
     print("== getblockchaininfo fields/types ==")
     bci = rpc.call("getblockchaininfo")
     for f in ("chain", "blocks", "headers", "bestblockhash", "verificationprogress",
@@ -1240,110 +1686,17 @@ def main() -> int:
         lambda: rpc.call("getwalletinfo").get("txcount"),
         key=len,
     )
-    ck("z_listactivity is list", isinstance(act, list))
-    act_ids = [a.get("txid") for a in act if isinstance(a, dict)]
-    ck("z_listactivity txids are unique", len(act_ids) == len(set(act_ids)),
-       (len(act_ids), len(set(act_ids))))
-    ck("z_listactivity covers wallet txcount",
-       isinstance(txcount, int) and len(act) == txcount, (len(act), txcount))
-    for a in act:
-        for f in ("txid", "status", "confirmations", "time", "timereceived",
-                  "walletconflicts", "accountBalanceDeltaZat", "totalSpentZat",
-                  "totalReceivedZat", "hasChange", "isShielding",
-                  "visibleOutputCount", "outputs"):
-            ck(f"z_listactivity entry has {f}", f in a)
-        ck("z_listactivity status valid",
-           a.get("status") in ("mined", "waiting", "expired"), a.get("status"))
-        ck("z_listactivity isShielding is bool",
-           isinstance(a.get("isShielding"), bool), a.get("isShielding"))
-        ck("z_listactivity integer amounts",
-           all(isinstance(a.get(f), int) and not isinstance(a.get(f), bool)
-               for f in ("accountBalanceDeltaZat", "totalSpentZat",
-                         "totalReceivedZat", "visibleOutputCount")))
-        ck("z_listactivity delta arithmetic",
-           a["accountBalanceDeltaZat"] == a["totalReceivedZat"] - a["totalSpentZat"])
-        if "feePaidZat" in a:
-            ck("z_listactivity feePaidZat int",
-               isinstance(a["feePaidZat"], int) and a["feePaidZat"] >= 0)
-        if a.get("status") == "expired":
-            ck("z_listactivity expired confirmation -1",
-               a.get("confirmations") == -1)
-        elif a.get("status") == "waiting":
-            ck("z_listactivity waiting confirmation 0",
-               a.get("confirmations") == 0)
-        ck("z_listactivity outputs is list", isinstance(a.get("outputs"), list))
-        for o in a.get("outputs", []):
-            for f in ("pool", "outindex", "valueZat", "fromWallet", "toWallet",
-                      "isChange", "recipientKeyScope", "isInternal",
-                      "visibleInHistory"):
-                ck(f"z_listactivity output has {f}", f in o)
-            ck("z_listactivity output pool valid",
-               o.get("pool") in ("transparent", "sapling", "orchard", "ironwood"),
-               o.get("pool"))
-            ck("z_listactivity output valueZat nonnegative int",
-               isinstance(o.get("valueZat"), int) and o["valueZat"] >= 0)
-            ck("z_listactivity output key scope valid",
-               o.get("recipientKeyScope") in (None, -1, 0, 1, 2))
-        ck("z_listactivity visibleOutputCount matches outputs",
-           a.get("visibleOutputCount") ==
-           sum(1 for o in a.get("outputs", []) if o.get("visibleInHistory")))
-        ck("z_listactivity omits memos",
-           "memo" not in a and "memoStr" not in a and
-           all("memo" not in o and "memoStr" not in o for o in a.get("outputs", [])))
-    forbidden = find_forbidden_keys(act)
-    ck("z_listactivity has no forbidden memo/key material fields",
-       not forbidden, ",".join(forbidden))
+    act_ids = check_z_listactivity_records(ck, act, txcount)
 
     # Legacy per-output history remains a subset of the transaction inventory, and a
     # transaction with no visible outputs must not appear in legacy history.
     legacy_act = rpc.call("z_listtransactions", max(int(txcount or 0) * 16 + 100, 1000))
     legacy_ids = {e.get("txid") for e in legacy_act if isinstance(e, dict)}
-    ck("z_listactivity covers every legacy txid", legacy_ids <= set(act_ids),
-       f"missing={len(legacy_ids - set(act_ids))}")
-    invisible_ids = {a["txid"] for a in act if a.get("visibleOutputCount") == 0}
-    ck("legacy history omits zero-visible-output transactions",
-       not (invisible_ids & legacy_ids),
-       f"overlap={len(invisible_ids & legacy_ids)}")
+    check_z_listactivity_legacy_relation(ck, act, act_ids, legacy_ids)
 
     # Pagination is transaction-level and deterministic; from skips newest, pages are oldest
-    # first, so reversing page order reconstructs the unpaged oldest-first walk. Check more than
-    # one page size, including the count=2 shape used for deterministic pagination checks.
-    for page_size in (2, 3):
-        pages = []
-        from_i = 0
-        while True:
-            chunk = rpc.call("z_listactivity", page_size, from_i)
-            if not chunk:
-                break
-            ck(f"z_listactivity count={page_size} page respects count",
-               len(chunk) <= page_size, len(chunk))
-            pages.append(chunk)
-            from_i += page_size
-            if from_i > 1000000:
-                ck("z_listactivity pagination terminates", False)
-                break
-        paged = [a for chunk in reversed(pages) for a in chunk]
-        ck(f"z_listactivity count={page_size} pagination reconstructs unpaged activity",
-           [a.get("txid") for a in paged] == act_ids,
-           f"paged={len(paged)} unpaged={len(act_ids)}")
-    ck("z_listactivity count=0 is empty", rpc.call("z_listactivity", 0) == [])
-    tip = rpc.call("getblockcount")
-    future = rpc.call("z_listactivity", 100, 0, False, tip + 1_000_000, tip + 1_000_001)
-    ck("z_listactivity future-only range is empty", future == [], len(future))
-    for bad_args, want in [
-        ((-1,), -8),
-        ((10, 0, False, 50, 10), -8),
-        ((10, 0, False, -1), -8),
-        ((10, 0, False, None, None, -1), -8),
-        ((10, 0, "yes"), -3),
-        ((10, 0, False, "soon"), -3),
-        ((10, 0, False, None, None, 1, 99), -1),
-    ]:
-        try:
-            rpc.call("z_listactivity", *bad_args)
-            ck(f"z_listactivity {bad_args} raises", False)
-        except JSONRPCException as e:
-            ck(f"z_listactivity {bad_args} -> {want}", e.code == want, e.code)
+    # first, so reversing page order reconstructs the unpaged oldest-first walk.
+    check_z_listactivity_pagination(ck, rpc, act_ids)
 
     if target_fixture is not None:
         run_target_acceptance_checks(

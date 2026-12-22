@@ -570,6 +570,32 @@ older 50. An empty wallet, an empty page, or a range with no matching transactio
 `[]`. Future-only height ranges and `count=0` also return `[]`. Malformed parameters return
 `-8` / `-3`, like the other history RPCs.
 
+### Conformance validation
+
+`scripts/conformance.py` has a full wire-format suite and an isolated target acceptance
+mode. The full suite is for synthetic funded test wallets only: it may create addresses,
+start send operations, and exercise encrypted-wallet/passphrase state flows. Do not point
+it at a production or real wallet. Passing `--target-file` alone still runs that full suite
+and is not a read-only acceptance path.
+
+The isolated read-only wallet-specific path is:
+
+```sh
+python3 scripts/conformance.py --target-only --target-file /path/to/target.json
+```
+
+`--target-only` requires `--target-file` and rejects `--passphrase`. It runs only
+`z_listactivity` / `z_listtransactions` target reconciliation plus read-only chain, wallet,
+and balance snapshot checks, then returns. Its RPC allowlist is exactly `getwalletinfo`,
+`getblockchaininfo`, `getblockcount`, `getbestblockhash`, `getbalances`, `z_listactivity`,
+and `z_listtransactions`; it never creates addresses, sends, changes wallet state, or runs
+address, encryption, or other conformance sections. It validates the selected wallet and
+stable chain/txcount/balance snapshot and does not retry if any of those change. Exit status
+is 0 when all target-only checks pass, 1 for a failed/review-required target check (with no
+unrelated sections run), and 2 for usage or fixture errors. Logs contain only counts,
+field names, and scalar metadata, never addresses, memos, credentials, or whole activity
+records.
+
 ## Reorgs
 
 zecd follows chain reorgs automatically: the scanner detects the fork via a block-hash
