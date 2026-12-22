@@ -1192,6 +1192,100 @@ mod tests {
         assert_eq!(code, Some(RPC_WALLET_NOT_FOUND as i64));
     }
 
+    /// `z_listactivity` validates its arguments before wallet resolution, uses the same
+    /// argument taxonomy as the history RPCs, and rejects over-arity calls with Core's help
+    /// error.
+    #[tokio::test]
+    async fn z_listactivity_parameter_validation() {
+        use crate::error::codes::{
+            RPC_INVALID_PARAMETER, RPC_MISC_ERROR, RPC_TYPE_ERROR, RPC_WALLET_NOT_FOUND,
+        };
+        let call = |params: &str| {
+            let body = format!(r#"{{"method":"z_listactivity","id":1,"params":{params}}}"#);
+            async move { call_err_code(&body).await }
+        };
+
+        // A well-formed call clears argument validation and reaches wallet resolution.
+        assert_eq!(call("[]").await, Some(RPC_WALLET_NOT_FOUND as i64));
+        for (params, want) in [
+            ("[-1]", RPC_INVALID_PARAMETER),
+            ("[10,-5]", RPC_INVALID_PARAMETER),
+            (r#"["ten"]"#, RPC_TYPE_ERROR),
+            (r#"[10,0,"yes"]"#, RPC_TYPE_ERROR),
+            (r#"[10,0,false,"soon"]"#, RPC_TYPE_ERROR),
+            (r#"[10,0,false,-1]"#, RPC_INVALID_PARAMETER),
+            ("[10,0,false,50,10]", RPC_INVALID_PARAMETER),
+            ("[10,0,false,null,null,-1]", RPC_INVALID_PARAMETER),
+            (r#"[10,0,false,null,null,"two"]"#, RPC_TYPE_ERROR),
+            ("[10,0,false,null,null,1,99]", RPC_MISC_ERROR),
+        ] {
+            assert_eq!(
+                call(params).await,
+                Some(want as i64),
+                "z_listactivity {params} should return {want}"
+            );
+        }
+    }
+
+    /// The full-activity RPC dispatches against a real (empty) wallet database and fails closed
+    /// with a wallet error if its unscoped handle would span multiple accounts.
+    #[tokio::test]
+    async fn z_listactivity_dispatches_and_fails_closed_on_multiple_accounts() {
+        use crate::wallet::{CoinWallet, SyncStatus, WalletHandle};
+        use secrecy::SecretVec;
+        use zcash_client_backend::data_api::chain::ChainState;
+        use zcash_client_backend::data_api::{AccountBirthday, WalletWrite as _};
+        use zcash_primitives::block::BlockHash;
+        use zcash_protocol::consensus::BlockHeight;
+
+        let net = crate::network::regtest();
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::wallet::open::init_dbs(net, dir.path()).unwrap();
+        drop(db);
+        let mut handle = WalletHandle::for_test("default", net, SyncStatus::default());
+        handle.engine_dir = dir.path().to_path_buf();
+        let reg = WalletRegistry::new("default".into());
+        reg.insert(CoinWallet::Zcash(handle));
+        let mut state = test_state();
+        state.app.registry = Arc::new(reg);
+
+        let call = |state: HttpState| async move {
+            let r = router(state)
+                .oneshot(req(
+                    r#"{"method":"z_listactivity","id":1}"#,
+                    Some(("u", "p")),
+                ))
+                .await
+                .unwrap();
+            (r.status(), body_json(r).await)
+        };
+
+        let (status, v) = call(state.clone()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(v["result"], Value::Array(Vec::new()), "{v}");
+
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(BlockHeight::from_u32(0), BlockHash([0u8; 32])),
+            None,
+        );
+        let mut db = crate::wallet::open::init_dbs(net, dir.path()).unwrap();
+        db.create_account("a", &SecretVec::new(vec![7u8; 64]), &birthday, None)
+            .unwrap();
+        db.create_account("b", &SecretVec::new(vec![8u8; 64]), &birthday, None)
+            .unwrap();
+        drop(db);
+
+        let (status, v) = call(state).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(v["error"]["code"], serde_json::json!(-4), "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("multiple accounts")),
+            "{v}"
+        );
+    }
+
     #[tokio::test]
     async fn parameter_validation_codes() {
         use crate::error::codes::{RPC_INVALID_ADDRESS_OR_KEY, RPC_INVALID_PARAMETER};
@@ -1289,6 +1383,7 @@ mod tests {
             r#"{"method":"getbalances","id":1,"params":[]}"#,
             r#"{"method":"getrawtransaction","id":1,"params":["00"]}"#,
             r#"{"method":"sendrawtransaction","id":1,"params":["00"]}"#,
+            r#"{"method":"z_listactivity","id":1,"params":[]}"#,
             r#"{"method":"z_validateaddress","id":1,"params":["tmGqwWtL7RsbxikDSN26gsbicxVr2xJNe86"]}"#,
         ] {
             let code = call_err_code(body).await;
