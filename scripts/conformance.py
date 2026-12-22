@@ -11,10 +11,14 @@ expected Bitcoin Core codes.
 
 Usage:  python3 scripts/conformance.py [--url http://127.0.0.1:18232/] [--user u] [--password p]
                                        [--passphrase <wallet passphrase>]
+                                       [--target-file /path/to/private-target.json]
 
 `--passphrase`: the wallet passphrase, when the wallet under test is encrypted. Enables the
 full encryption state machine (lock/unlock/passphrase-change round-trips); the wallet is left
 as it was found (same passphrase, unlocked).
+`--target-file`: optional private JSON fixture for wallet-specific acceptance checks: target
+metadata, txcount/legacy counts, exact delta arithmetic, and legacy omission. No target values
+are stored in this script.
 """
 import argparse
 import base64
@@ -123,6 +127,210 @@ def bech32m_encode(hrp, data):
     return hrp + "1" + "".join(charset[d] for d in five + checksum)
 
 
+# Optional wallet-specific acceptance fixture, supplied by the operator as a private JSON
+# file. The script never contains target ids, hashes, or expected amounts; no classification
+# is ever inferred from amount, fee, output count, or omission shape.
+TARGET_REQUIRED_KEYS = (
+    "txid",
+    "is_shielding",
+    "account_balance_delta_zat",
+    "fee_paid_zat",
+    "status",
+    "blockheight",
+    "blockhash",
+    "visible_output_count",
+    "wallet_transaction_count",
+    "legacy_unique_transaction_count",
+    "legacy_omitted_transaction_count",
+    "legacy_visible_net_zat",
+    "balance_total_zat",
+)
+
+TARGET_FIELD_MAP = (
+    ("is_shielding", "isShielding", "bool"),
+    ("account_balance_delta_zat", "accountBalanceDeltaZat", "int"),
+    ("fee_paid_zat", "feePaidZat", "int"),
+    ("status", "status", "str"),
+    ("blockheight", "blockheight", "int"),
+    ("blockhash", "blockhash", "str"),
+    ("visible_output_count", "visibleOutputCount", "int"),
+)
+
+FORBIDDEN_ACTIVITY_KEYS = {
+    "memo",
+    "memostr",
+    "privkey",
+    "privatekey",
+    "seed",
+    "mnemonic",
+    "ufvk",
+    "ufk",
+    "fvk",
+    "viewkey",
+    "viewingkey",
+    "spendingkey",
+    "secret",
+    "password",
+    "passphrase",
+    "credential",
+    "credentials",
+    "rpcpassword",
+}
+
+
+def _exact_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _normalized_key(key):
+    return key.replace("_", "").replace("-", "").lower()
+
+
+def find_forbidden_keys(value):
+    """Return forbidden activity field names found recursively, never their values."""
+    found = set()
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if isinstance(key, str) and _normalized_key(key) in FORBIDDEN_ACTIVITY_KEYS:
+                found.add(key)
+            found.update(find_forbidden_keys(item))
+    elif isinstance(value, list):
+        for item in value:
+            found.update(find_forbidden_keys(item))
+    return sorted(found)
+
+
+def load_target_fixture(path):
+    with open(path, "r", encoding="utf-8") as f:
+        obj = json.load(f)
+    if not isinstance(obj, dict):
+        raise ValueError("target fixture must be a JSON object")
+    missing = [k for k in TARGET_REQUIRED_KEYS if k not in obj]
+    if missing:
+        raise ValueError("target fixture missing fields: " + ", ".join(missing))
+    if not isinstance(obj["txid"], str) or len(obj["txid"]) != 64:
+        raise ValueError("target fixture txid must be a 64-character hex string")
+    if not isinstance(obj["is_shielding"], bool):
+        raise ValueError("target fixture is_shielding must be a boolean")
+    if not isinstance(obj["status"], str) or not isinstance(obj["blockhash"], str):
+        raise ValueError("target fixture status/blockhash must be strings")
+    for key in (
+        "account_balance_delta_zat",
+        "fee_paid_zat",
+        "blockheight",
+        "visible_output_count",
+        "wallet_transaction_count",
+        "legacy_unique_transaction_count",
+        "legacy_omitted_transaction_count",
+        "legacy_visible_net_zat",
+        "balance_total_zat",
+    ):
+        if not _exact_int(obj[key]):
+            raise ValueError(f"target fixture {key} must be an integer")
+    return obj
+
+
+def run_target_acceptance_checks(ck, fixture, act, act_ids, txcount, legacy_entries, legacy_ids):
+    """Validate a wallet-specific fixture using only explicit node metadata.
+
+    A shielding classification is never derived from amounts, fees, output shape, or
+    visibleOutputCount. The fixture names the target txid and its expected isShielding value;
+    the actual record must match that field exactly.
+    """
+    target = next(
+        (a for a in act if isinstance(a, dict) and a.get("txid") == fixture["txid"]),
+        None,
+    )
+    ck("target transaction present in z_listactivity", target is not None)
+    if target is None:
+        return
+
+    for fixture_key, rpc_key, kind in TARGET_FIELD_MAP:
+        expected = fixture[fixture_key]
+        actual = target.get(rpc_key)
+        if kind == "bool":
+            ok = isinstance(actual, bool) and actual is expected
+        elif kind == "int":
+            ok = _exact_int(actual) and actual == expected
+        else:
+            ok = isinstance(actual, str) and actual == expected
+        # Do not dump wallet addresses or whole records into the log.
+        ck(
+            f"target {rpc_key} matches fixture",
+            ok,
+            f"actual={actual!r} expected={expected!r}" if not ok else "",
+        )
+
+    activity_unique = set(act_ids)
+    ck(
+        "activity unique txid count reconciles with wallet txcount",
+        _exact_int(txcount) and len(act) == len(activity_unique) == txcount,
+        f"activity={len(activity_unique)} txcount={txcount!r}",
+    )
+    ck(
+        "activity unique txid count matches fixture",
+        len(activity_unique) == fixture["wallet_transaction_count"],
+        f"actual={len(activity_unique)} expected={fixture['wallet_transaction_count']}",
+    )
+    ck(
+        "legacy unique txid count matches fixture",
+        len(legacy_ids) == fixture["legacy_unique_transaction_count"],
+        f"actual={len(legacy_ids)} expected={fixture['legacy_unique_transaction_count']}",
+    )
+    ck("legacy txids are a subset of activity", legacy_ids <= activity_unique,
+       f"missing={len(legacy_ids - activity_unique)}")
+    omitted = activity_unique - legacy_ids
+    ck(
+        "legacy omitted transaction count matches fixture",
+        len(omitted) == fixture["legacy_omitted_transaction_count"],
+        f"actual={len(omitted)} expected={fixture['legacy_omitted_transaction_count']}",
+    )
+    ck("target transaction is omitted by legacy history", fixture["txid"] in omitted)
+
+    amounts = []
+    for entry in legacy_entries:
+        if not isinstance(entry, dict) or not _exact_int(entry.get("amountZat")):
+            amounts = None
+            break
+        amounts.append(entry["amountZat"])
+    ck("legacy entries carry exact integer amountZat", amounts is not None)
+    if amounts is None:
+        return
+    legacy_net = sum(amounts)
+    ck(
+        "legacy visible net matches fixture",
+        legacy_net == fixture["legacy_visible_net_zat"],
+        f"actual={legacy_net} expected={fixture['legacy_visible_net_zat']}",
+    )
+
+    delta = target.get("accountBalanceDeltaZat")
+    fee = target.get("feePaidZat")
+    if not _exact_int(delta):
+        ck("target accountBalanceDeltaZat is exact integer", False, f"actual={delta!r}")
+        return
+    balance_total = legacy_net + delta
+    residual = balance_total - fixture["balance_total_zat"]
+    ck(
+        "legacy visible net plus target delta equals balance total",
+        residual == 0,
+        f"computed={balance_total} expected={fixture['balance_total_zat']} residual={residual}",
+    )
+    ck("arithmetic residual is zero", residual == 0, f"residual={residual}")
+    if _exact_int(fee) and fee > 0:
+        double_subtracted = legacy_net + delta - fee
+        ck(
+            "fee is included in accountBalanceDeltaZat and not subtracted twice",
+            double_subtracted == fixture["balance_total_zat"] - fee
+            and double_subtracted != fixture["balance_total_zat"],
+            f"double_subtracted={double_subtracted} expected={fixture['balance_total_zat'] - fee}",
+        )
+    ck(
+        "z_listactivity contains no memo or key material",
+        not find_forbidden_keys(act),
+        ",".join(find_forbidden_keys(act)),
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://127.0.0.1:18232/")
@@ -130,7 +338,16 @@ def main() -> int:
     ap.add_argument("--password", default="p")
     ap.add_argument("--passphrase", default="",
                     help="wallet passphrase (enables the encrypted-wallet state-machine checks)")
+    ap.add_argument("--target-file", default="",
+                    help="optional private JSON fixture for wallet-specific target acceptance checks")
     args = ap.parse_args()
+    target_fixture = None
+    if args.target_file:
+        try:
+            target_fixture = load_target_fixture(args.target_file)
+        except (OSError, ValueError, json.JSONDecodeError) as e:
+            print(f"invalid target fixture: {e}", file=sys.stderr)
+            return 2
     rpc = AuthServiceProxy(args.url, args.user, args.password)
 
     passed = failed = 0
@@ -1032,7 +1249,7 @@ def main() -> int:
                   "walletconflicts", "accountBalanceDeltaZat", "totalSpentZat",
                   "totalReceivedZat", "hasChange", "isShielding",
                   "visibleOutputCount", "outputs"):
-            ck(f"z_listactivity entry has {f}", f in a, a.get("txid"))
+            ck(f"z_listactivity entry has {f}", f in a)
         ck("z_listactivity status valid",
            a.get("status") in ("mined", "waiting", "expired"), a.get("status"))
         ck("z_listactivity integer amounts",
@@ -1040,81 +1257,94 @@ def main() -> int:
                for f in ("accountBalanceDeltaZat", "totalSpentZat",
                          "totalReceivedZat", "visibleOutputCount")))
         ck("z_listactivity delta arithmetic",
-           a["accountBalanceDeltaZat"] == a["totalReceivedZat"] - a["totalSpentZat"], a)
+           a["accountBalanceDeltaZat"] == a["totalReceivedZat"] - a["totalSpentZat"])
         if "feePaidZat" in a:
             ck("z_listactivity feePaidZat int",
-               isinstance(a["feePaidZat"], int) and a["feePaidZat"] >= 0, a)
+               isinstance(a["feePaidZat"], int) and a["feePaidZat"] >= 0)
         if a.get("status") == "expired":
             ck("z_listactivity expired confirmation -1",
-               a.get("confirmations") == -1, a)
+               a.get("confirmations") == -1)
         elif a.get("status") == "waiting":
             ck("z_listactivity waiting confirmation 0",
-               a.get("confirmations") == 0, a)
-        ck("z_listactivity outputs is list", isinstance(a.get("outputs"), list), a)
+               a.get("confirmations") == 0)
+        ck("z_listactivity outputs is list", isinstance(a.get("outputs"), list))
         for o in a.get("outputs", []):
             for f in ("pool", "outindex", "valueZat", "fromWallet", "toWallet",
                       "isChange", "recipientKeyScope", "isInternal",
                       "visibleInHistory"):
-                ck(f"z_listactivity output has {f}", f in o, o)
+                ck(f"z_listactivity output has {f}", f in o)
             ck("z_listactivity output pool valid",
                o.get("pool") in ("transparent", "sapling", "orchard", "ironwood"),
                o.get("pool"))
             ck("z_listactivity output valueZat nonnegative int",
-               isinstance(o.get("valueZat"), int) and o["valueZat"] >= 0, o)
+               isinstance(o.get("valueZat"), int) and o["valueZat"] >= 0)
             ck("z_listactivity output key scope valid",
-               o.get("recipientKeyScope") in (None, -1, 0, 1, 2), o)
+               o.get("recipientKeyScope") in (None, -1, 0, 1, 2))
         ck("z_listactivity visibleOutputCount matches outputs",
            a.get("visibleOutputCount") ==
-           sum(1 for o in a.get("outputs", []) if o.get("visibleInHistory")), a)
+           sum(1 for o in a.get("outputs", []) if o.get("visibleInHistory")))
         ck("z_listactivity omits memos",
            "memo" not in a and "memoStr" not in a and
-           all("memo" not in o and "memoStr" not in o for o in a.get("outputs", [])), a)
+           all("memo" not in o and "memoStr" not in o for o in a.get("outputs", [])))
+    forbidden = find_forbidden_keys(act)
+    ck("z_listactivity has no forbidden memo/key material fields",
+       not forbidden, ",".join(forbidden))
 
     # Legacy per-output history remains a subset of the transaction inventory, and a
     # transaction with no visible outputs must not appear in legacy history.
     legacy_act = rpc.call("z_listtransactions", max(int(txcount or 0) * 16 + 100, 1000))
     legacy_ids = {e.get("txid") for e in legacy_act if isinstance(e, dict)}
     ck("z_listactivity covers every legacy txid", legacy_ids <= set(act_ids),
-       legacy_ids - set(act_ids))
+       f"missing={len(legacy_ids - set(act_ids))}")
     invisible_ids = {a["txid"] for a in act if a.get("visibleOutputCount") == 0}
     ck("legacy history omits zero-visible-output transactions",
-       not (invisible_ids & legacy_ids), invisible_ids & legacy_ids)
+       not (invisible_ids & legacy_ids),
+       f"overlap={len(invisible_ids & legacy_ids)}")
 
     # Pagination is transaction-level and deterministic; from skips newest, pages are oldest
-    # first, so reversing page order reconstructs the unpaged oldest-first walk.
-    pages = []
-    page_size = 3
-    from_i = 0
-    while True:
-        chunk = rpc.call("z_listactivity", page_size, from_i)
-        if not chunk:
-            break
-        ck("z_listactivity page respects count", len(chunk) <= page_size, len(chunk))
-        pages.append(chunk)
-        from_i += page_size
-        if from_i > 1000000:
-            ck("z_listactivity pagination terminates", False)
-            break
-    paged = [a for chunk in reversed(pages) for a in chunk]
-    ck("z_listactivity pagination reconstructs unpaged activity",
-       [a.get("txid") for a in paged] == act_ids,
-       ([a.get("txid") for a in paged][:5], act_ids[:5]))
+    # first, so reversing page order reconstructs the unpaged oldest-first walk. Check more than
+    # one page size, including the count=2 shape used by the fiat acceptance run.
+    for page_size in (2, 3):
+        pages = []
+        from_i = 0
+        while True:
+            chunk = rpc.call("z_listactivity", page_size, from_i)
+            if not chunk:
+                break
+            ck(f"z_listactivity count={page_size} page respects count",
+               len(chunk) <= page_size, len(chunk))
+            pages.append(chunk)
+            from_i += page_size
+            if from_i > 1000000:
+                ck("z_listactivity pagination terminates", False)
+                break
+        paged = [a for chunk in reversed(pages) for a in chunk]
+        ck(f"z_listactivity count={page_size} pagination reconstructs unpaged activity",
+           [a.get("txid") for a in paged] == act_ids,
+           f"paged={len(paged)} unpaged={len(act_ids)}")
     ck("z_listactivity count=0 is empty", rpc.call("z_listactivity", 0) == [])
     tip = rpc.call("getblockcount")
     future = rpc.call("z_listactivity", 100, 0, False, tip + 1_000_000, tip + 1_000_001)
-    ck("z_listactivity future-only range is empty", future == [], future)
+    ck("z_listactivity future-only range is empty", future == [], len(future))
     for args, want in [
         ((-1,), -8),
         ((10, 0, False, 50, 10), -8),
         ((10, 0, False, -1), -8),
         ((10, 0, False, None, None, -1), -8),
+        ((10, 0, "yes"), -3),
         ((10, 0, False, "soon"), -3),
+        ((10, 0, False, None, None, 1, 99), -1),
     ]:
         try:
             rpc.call("z_listactivity", *args)
             ck(f"z_listactivity {args} raises", False)
         except JSONRPCException as e:
             ck(f"z_listactivity {args} -> {want}", e.code == want, e.code)
+
+    if target_fixture is not None:
+        run_target_acceptance_checks(
+            ck, target_fixture, act, act_ids, txcount, legacy_act, legacy_ids
+        )
 
     print("== listsinceblock (restart-safe poller) ==")
     lsb = rpc.call("listsinceblock")
