@@ -16,13 +16,14 @@
 
 services:
   zebra:
-    # Pin to a verified release (zebra tags have no 'v' prefix). Zebra 7 is the first to follow
-    # NU7, which activated on testnet at height 4,465,026 and activates on mainnet at 3,543,405;
-    # a 6.x node falls off the chain at either. Both networks use this pin (the mainnet override
-    # leaves the image alone). 7.0.0 migrates the state database from v28 to v29 on first start,
-    # and going back to 6.x afterwards means a full resync, so back up `state/v28` first if a
-    # rollback matters.
-    image: zfnd/zebra:7.0.0
+    # Pin to a verified release (zebra tags have no 'v' prefix). Zebra 8.0.0 is the first to
+    # follow NU8, active on testnet from height 4,726,000 and on mainnet from 3,685,000; a 7.x
+    # node falls off the chain at either. Both networks use this pin (the mainnet override leaves
+    # the image alone). Zebra 8 moves the state database from v29 to v30 on first start and 7.x
+    # cannot read it afterwards, so back up `state/v29` first if a rollback matters; coming from
+    # 6.x it resyncs in full. 8.0.1 stops running after mainnet block 3,777,123 (about 12 January
+    # 2027), so move this pin to a newer release before then.
+    image: zfnd/zebra:8.0.1
     restart: unless-stopped
     command: ["zebrad", "-c", "/etc/zebra/zebrad.toml", "start"]
     volumes:
