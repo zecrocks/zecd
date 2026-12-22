@@ -129,7 +129,9 @@ def bech32m_encode(hrp, data):
 
 # Optional wallet-specific acceptance fixture, supplied by the operator as a private JSON
 # file. The script never contains target ids, hashes, or expected amounts; no classification
-# is ever inferred from amount, fee, output count, or omission shape.
+# is ever inferred from amount, fee, output count, or omission shape. The target's
+# is_shielding boolean is compared exactly with the node's isShielding metadata; false is not
+# treated as proof that the target avoided a shielded pool.
 TARGET_REQUIRED_KEYS = (
     "txid",
     "is_shielding",
@@ -1252,6 +1254,8 @@ def main() -> int:
             ck(f"z_listactivity entry has {f}", f in a)
         ck("z_listactivity status valid",
            a.get("status") in ("mined", "waiting", "expired"), a.get("status"))
+        ck("z_listactivity isShielding is bool",
+           isinstance(a.get("isShielding"), bool), a.get("isShielding"))
         ck("z_listactivity integer amounts",
            all(isinstance(a.get(f), int) and not isinstance(a.get(f), bool)
                for f in ("accountBalanceDeltaZat", "totalSpentZat",

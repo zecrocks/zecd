@@ -5890,6 +5890,45 @@ mod tests {
         assert_eq!(v["outputs"][0]["isInternal"], json!(false));
         assert_eq!(v["outputs"][0]["visibleInHistory"], json!(true));
         assert_eq!(v["outputs"][0]["address"], json!("tmReceiver"));
+        assert_eq!(v["isShielding"], json!(false));
+
+        // Explicit transparent-to-shielded payment: a visible shielded output can coexist with
+        // the wallet view's isShielding=false flag (an explicit non-change sent payment is
+        // recorded). The renderer copies the view metadata rather than inferring from the pool.
+        let mut explicit_shielded = tx(
+            Some(61),
+            false,
+            Some(10_000),
+            vec![TxOutputRecord {
+                pool: 3,
+                output_index: 0,
+                from_account: Some(uuid::Uuid::from_u128(1)),
+                to_account: Some(uuid::Uuid::from_u128(1)),
+                to_address: Some("u1ExampleExternal".to_string()),
+                value: 150_000_000,
+                is_change: false,
+                recipient_key_scope: Some(read::EXTERNAL_KEY_SCOPE),
+                memo: None,
+                diversifier_index: Some(1),
+            }],
+        );
+        explicit_shielded.account_balance_delta = -10_000;
+        let rec = read::ActivityRecord {
+            tx: explicit_shielded,
+            total_spent: 150_010_000,
+            total_received: 150_000_000,
+            has_change: false,
+            is_shielding: false,
+        };
+        let v = activity_json(&NET, scope, &st, Some(1_700_000_125), &rec);
+        assert_eq!(v["isShielding"], json!(false));
+        assert_eq!(v["visibleOutputCount"], json!(1));
+        assert_eq!(v["accountBalanceDeltaZat"], json!(-10_000));
+        assert_eq!(v["outputs"][0]["pool"], json!("orchard"));
+        assert_eq!(v["outputs"][0]["fromWallet"], json!(true));
+        assert_eq!(v["outputs"][0]["toWallet"], json!(true));
+        assert_eq!(v["outputs"][0]["isInternal"], json!(false));
+        assert_eq!(v["outputs"][0]["visibleInHistory"], json!(true));
 
         // Ordinary external send, unmined: exact signed delta and positive fee magnitude.
         let mut send = tx(
