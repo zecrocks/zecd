@@ -383,7 +383,7 @@ used, and memos are never returned by this method.
 | `totalReceivedZat` | Recorded value of the account's outputs received, including internal/change (non-negative; may be partial). |
 | `feePaidZat` | Positive whole-transaction fee recorded by the wallet; omitted when unknown. It is not allocated between accounts and is not by itself proof this account funded it; the wallet view can record the public fee on a receive too. |
 | `hasChange` | Wallet view flag: at least one received output was marked change. |
-| `isShielding` | Wallet view classification; factual recorded metadata, not a guess of intent for every omitted transaction. |
+| `isShielding` | Wallet-view metadata from `v_transactions`: true when recorded spends are transparent, recorded receipts are shielded, at least one spend and receipt exist, and no non-change sent note is counted. False is not proof that the transaction did not enter a shielded pool. |
 | `visibleOutputCount` | Number of nested outputs where `visibleInHistory` is true. `0` means legacy per-output history omits the transaction entirely. Counts outputs, not legacy send/receive entry pairs. |
 | `outputs` | Every recorded output, including internal/change outputs; always an array (possibly empty). |
 | `outputs[].pool` | `"transparent"`, `"sapling"`, `"orchard"`, `"ironwood"`, or `"unknown"`. |
@@ -402,11 +402,19 @@ allocation between accounts. Do not use `totalSpentZat` or `totalReceivedZat` in
 identity without first establishing their semantics for the records being reconciled; discovery
 can leave them partial.
 
-`isShielding` is wallet-view metadata, not an inference rule. Never classify a transaction as
-shielding from its amount, fee, output shape, `visibleOutputCount: 0`, or omission from legacy
-history; promote a shielding classification only when the node returns `isShielding: true`.
-Likewise, `visibleOutputCount: 0` and an empty `outputs` array are legitimate activity and must
-not cause a transaction to be dropped from the inventory.
+`isShielding` is a wallet-view metadata flag copied from `v_transactions`; it is not a generic
+label for every transaction entering a shielded pool and is not an intent inference. In the
+wallet view it is true only when the recorded wallet-spent notes are transparent, all recorded
+wallet-received notes are shielded, there is at least one recorded spend and received note, and
+the view counts no non-change sent note (a sent note not linked to a change-marked received
+output). It can therefore be true for internal-only activity with `visibleOutputCount: 0`, and
+it can be false for explicit payment shapes such as the tested `z_sendmany`, `z_shieldcoinbase`,
+and `z_mergetoaddress` flows that record a non-change sent payment into a shielded pool. Thus
+`isShielding: false` is not proof that a transaction was not shielded, and `isShielding: true`
+is the view's recorded classification, not a separate protocol label. Amounts, fees, empty
+outputs, internal change, output counts, and omission from legacy history are not classification
+evidence by themselves. Likewise, `visibleOutputCount: 0` and an empty `outputs` array are
+legitimate activity and must not cause a transaction to be dropped from the inventory.
 
 Completeness is **relative to the selected wallet database's recorded activity**. The method
 does not prove recovery of all external wallet history, that the birth height is early enough,
@@ -459,7 +467,8 @@ A transparent-to-shielded self-shielding transaction with no legacy visible entr
 wallet spent 100010000 zatoshis of transparent value, received 100000000 zatoshis as internal
 change, and paid a 10000-zatoshi fee; `accountBalanceDeltaZat` is `-10000` (legacy
 `gettransaction.amount` adds the fee back and reports zero), `visibleOutputCount` is `0`, and
-the transaction is nevertheless present:
+the transaction is nevertheless present. Here the wallet view's `isShielding` metadata is true;
+that flag is not inferred from this shape:
 
 ```json
 [
@@ -494,6 +503,49 @@ the transaction is nevertheless present:
         "recipientKeyScope": 1,
         "isInternal": true,
         "visibleInHistory": false
+      }
+    ]
+  }
+]
+```
+
+An explicit transparent-to-shielded payment, such as the tested `z_sendmany`,
+`z_shieldcoinbase`, or `z_mergetoaddress` shapes, can enter a shielded pool and still report
+`isShielding: false`; `visibleOutputCount` is `1` for its visible payment output. This is wallet
+view metadata, not a statement that the transaction avoided shielded pools:
+
+```json
+[
+  {
+    "txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "status": "mined",
+    "confirmations": 8,
+    "blockhash": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "blockheight": 110,
+    "blockindex": 1,
+    "blocktime": 1700000100,
+    "expiryheight": 150,
+    "walletconflicts": [],
+    "time": 1700000100,
+    "timereceived": 1700000100,
+    "accountBalanceDeltaZat": -10000,
+    "totalSpentZat": 150010000,
+    "totalReceivedZat": 150000000,
+    "feePaidZat": 10000,
+    "hasChange": false,
+    "isShielding": false,
+    "visibleOutputCount": 1,
+    "outputs": [
+      {
+        "pool": "orchard",
+        "outindex": 0,
+        "valueZat": 150000000,
+        "fromWallet": true,
+        "toWallet": true,
+        "isChange": false,
+        "recipientKeyScope": 0,
+        "isInternal": false,
+        "visibleInHistory": true
       }
     ]
   }
