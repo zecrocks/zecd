@@ -73,6 +73,9 @@ jobs:
       - name: Build (both binaries)
         run: cargo build --bins
 
+      - name: Target-only conformance tests (Python)
+        run: python3 -m unittest discover -s scripts -p 'test_conformance.py' -v
+
       - name: Test (offline - includes the regtest network + wallet-lifecycle tests)
         run: cargo test
 

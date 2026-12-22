@@ -58,6 +58,7 @@ pub const ALL_METHODS: &[&str] = &[
     "getaddressinfo",
     "listtransactions",
     "z_listtransactions",
+    "z_listactivity",
     "listsinceblock",
     "gettransaction",
     "listunspent",
@@ -141,6 +142,7 @@ const MAX_POSITIONAL_ARGS: &[(&str, usize)] = &[
     ("getaddressinfo", 1),
     ("listtransactions", 4),
     ("z_listtransactions", 5),
+    ("z_listactivity", 6),
     ("listsinceblock", 4),
     ("gettransaction", 3),
     ("listunspent", 5),
@@ -192,12 +194,11 @@ enum MethodCoins {
 
 /// The coins that serve each dispatched method.
 ///
-/// The ten `z_*` methods are Zcash-only (shielded sends, the shielding/merge sweeps, the
-/// async-operation trio, address validation, and zcashd's account address derivation); the
-/// other 46 are the
-/// Bitcoin-Core dialect zecd implements for any coin. Today every loaded wallet is Zcash, so
-/// the gate this table drives can never fire - it lands as machinery with live tests, so the
-/// PR that adds an engine changes data rather than dispatch.
+/// The twelve `z_*` methods are Zcash-only (shielded sends, the shielding/merge sweeps, the
+/// async-operation trio, address validation, account address derivation, and full activity);
+/// the rest are the Bitcoin-Core dialect zecd implements for any coin. Today every loaded wallet
+/// is Zcash, so the gate this table drives can never fire - it lands as machinery with live
+/// tests, so the PR that adds an engine changes data rather than dispatch.
 ///
 /// Kept in lockstep with [`ALL_METHODS`] by the `method_coins_table_matches_all_methods` test.
 const ZCASH_ONLY: &[Coin] = &[Coin::Zcash];
@@ -248,6 +249,7 @@ const METHOD_COINS: &[(&str, MethodCoins)] = &[
     ("listreceivedbyaddress", MethodCoins::All),
     ("getaddressinfo", MethodCoins::All),
     ("z_listtransactions", MethodCoins::Only(ZCASH_ONLY)),
+    ("z_listactivity", MethodCoins::Only(ZCASH_ONLY)),
     // Wallet - management (fleet onboarding). Bitcoin-dialect method names, so `All`: what is
     // engine-specific is the format of `createwallet`'s `ufvk` option, not the method itself.
     ("createwallet", MethodCoins::All),
@@ -422,6 +424,7 @@ async fn dispatch_zecd(
         "getaddressinfo" => blocking(|| wallet_methods::getaddressinfo(state, wallet, req)),
         "listtransactions" => blocking(|| wallet_methods::listtransactions(state, wallet, req)),
         "z_listtransactions" => blocking(|| wallet_methods::z_listtransactions(state, wallet, req)),
+        "z_listactivity" => blocking(|| wallet_methods::z_listactivity(state, wallet, req)),
         "listsinceblock" => blocking(|| wallet_methods::listsinceblock(state, wallet, req)),
         "gettransaction" => wallet_methods::gettransaction(state, wallet, req).await,
         "listunspent" => blocking(|| wallet_methods::listunspent(state, wallet, req)),
@@ -579,7 +582,7 @@ mod tests {
             .iter()
             .filter(|(_, c)| *c != super::MethodCoins::All)
             .count();
-        assert_eq!(zcash_only, 11, "the Zcash-only surface is eleven methods");
+        assert_eq!(zcash_only, 12, "the Zcash-only surface is twelve methods");
     }
 
     #[test]

@@ -1723,6 +1723,264 @@ pub(crate) fn z_listtransactions(
     Ok(Value::Array(entries))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ActivityParams {
+    count: usize,
+    from: usize,
+    start_height: Option<u32>,
+    end_height: Option<u32>,
+    min_conf: Option<i64>,
+}
+
+/// Parse `z_listactivity`'s positional arguments:
+/// `count=10 from=0 includeWatchonly=false start_height=null end_height=null minconf=null`.
+///
+/// `count`/`from`/the height bounds reuse the exact strictness of `listtransactions` and
+/// `z_listtransactions`; `minconf` is an optional non-negative confirmation floor. Returns the
+/// parsed values without touching a wallet, so malformed calls fail before wallet resolution.
+fn activity_params(req: &RpcRequest) -> Result<ActivityParams, RpcError> {
+    let (count, from) = count_from_params(req, 0, 1)?;
+    match req.param(2) {
+        None | Some(Value::Null) | Some(Value::Bool(_)) => {}
+        Some(_) => return Err(RpcError::type_error("includeWatchonly must be a boolean")),
+    }
+    let start_height = height_param(req, 3, "start_height")?;
+    let end_height = height_param(req, 4, "end_height")?;
+    if let (Some(start), Some(end)) = (start_height, end_height) {
+        if start >= end {
+            return Err(RpcError::invalid_parameter(format!(
+                "start_height ({start}) must be below end_height ({end}); the range is \
+                 [start_height, end_height)"
+            )));
+        }
+    }
+    let min_conf = match req.param(5).filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => match v.as_i64() {
+            Some(n) if n >= 0 => Some(n),
+            Some(_) => return Err(RpcError::invalid_parameter("minconf must be non-negative")),
+            None => return Err(RpcError::type_error("minconf must be a number")),
+        },
+    };
+    Ok(ActivityParams {
+        count,
+        from,
+        start_height,
+        end_height,
+        min_conf,
+    })
+}
+
+/// Whether an output belongs to the selected account on its sent `from` side and/or its
+/// received `to` side. In a fleet shard database the merged output row can carry two different
+/// account UUIDs, so each side is compared against the scope instead of treating any non-NULL
+/// account as this wallet's.
+fn activity_involvement(scope: read::AccountScope, out: &read::TxOutputRecord) -> (bool, bool) {
+    let from_wallet = out
+        .from_account
+        .is_some_and(|account| scope.includes(account));
+    let to_wallet = out
+        .to_account
+        .is_some_and(|account| scope.includes(account));
+    (from_wallet, to_wallet)
+}
+
+/// Render one output for `z_listactivity`, returning `(json, visible_in_legacy_history)`.
+///
+/// `visible_in_legacy_history` mirrors the legacy per-output history renderers' omission rule
+/// (`!is_internal_change()` plus at least one wallet side) without inventing a legacy category,
+/// address, or change flag for an internal output. Memos are never read or rendered here.
+fn activity_output_json(
+    network: &crate::network::ZNetwork,
+    scope: read::AccountScope,
+    out: &read::TxOutputRecord,
+) -> (Value, bool) {
+    let (from_wallet, to_wallet) = activity_involvement(scope, out);
+    let is_internal = out.is_internal_change();
+    let visible_in_history = !is_internal && (from_wallet || to_wallet);
+    let address = display_address(network, out);
+    let mut obj = json!({
+        "pool": pool_name(out.pool),
+        "outindex": out.output_index,
+        "valueZat": out.value,
+        "fromWallet": from_wallet,
+        "toWallet": to_wallet,
+        "isChange": out.is_change,
+        "recipientKeyScope": out.recipient_key_scope,
+        "isInternal": is_internal,
+        "visibleInHistory": visible_in_history,
+    });
+    if !address.is_empty() {
+        obj["address"] = json!(address);
+    }
+    (obj, visible_in_history)
+}
+
+/// Render one `z_listactivity` transaction record. All monetary values are exact integers in
+/// zatoshis; no floating-point field is emitted. `feePaidZat`, when present, is the positive
+/// whole-transaction fee recorded by the wallet (not an allocation between accounts and not, by
+/// itself, proof that this account funded it).
+fn activity_json(
+    network: &crate::network::ZNetwork,
+    scope: read::AccountScope,
+    st: &SyncStatus,
+    first_seen: Option<i64>,
+    rec: &read::ActivityRecord,
+) -> Value {
+    let tx = &rec.tx;
+    let confirmations = tx_confirmations(st, tx);
+    let time = tx_time(tx, first_seen);
+    let mut outputs = Vec::with_capacity(tx.outputs.len());
+    let mut visible_output_count: u64 = 0;
+    for out in &tx.outputs {
+        let (entry, visible) = activity_output_json(network, scope, out);
+        visible_output_count += u64::from(visible);
+        outputs.push(entry);
+    }
+    let mut entry = json!({
+        "txid": tx.txid_hex,
+        "status": z_tx_status(tx),
+        "confirmations": confirmations,
+        "accountBalanceDeltaZat": tx.account_balance_delta,
+        "totalSpentZat": rec.total_spent,
+        "totalReceivedZat": rec.total_received,
+        "hasChange": rec.has_change,
+        "isShielding": rec.is_shielding,
+        "visibleOutputCount": visible_output_count,
+        "outputs": outputs,
+    });
+    if let Some(fee) = tx.fee_paid {
+        if let Ok(fee_zat) = i64::try_from(fee) {
+            entry["feePaidZat"] = json!(fee_zat);
+        }
+    }
+    if let Some(expiry) = tx.expiry_height.filter(|height| *height != 0) {
+        entry["expiryheight"] = json!(expiry);
+    }
+    push_wallet_tx_fields(&mut entry, tx, time);
+    entry
+}
+
+/// Validate the account scope for a full-activity read: scoped and no-account handles are
+/// unambiguous; an unscoped handle (`AccountScope::Any`) is accepted only when the database
+/// holds at most one account (the conventional wallet layout). Multiple accounts cannot be
+/// merged or attributed to one account honestly, so the RPC fails closed with `-4`.
+fn resolve_activity_scope(
+    engine_dir: &std::path::Path,
+    scope: read::AccountScope,
+) -> Result<read::AccountScope, RpcError> {
+    if matches!(scope, read::AccountScope::Any) && read::account_count(engine_dir)? > 1 {
+        return Err(RpcError::wallet(
+            "wallet database holds multiple accounts; z_listactivity requires the selected \
+             wallet to resolve to one account",
+        ));
+    }
+    Ok(scope)
+}
+
+/// `z_listactivity [count=10] [from=0] [includeWatchonly=false] [start_height] [end_height]
+/// [minconf]` - full wallet activity, one transaction-level object per wallet-involved
+/// transaction in the selected wallet's account scope.
+///
+/// This is an additive zecd extension for auditing and reconciliation. Unlike
+/// `z_listtransactions`/`listtransactions` (which emit one entry per visible output and therefore
+/// omit a transaction whose outputs are all internal/change, or which has no recorded output),
+/// `z_listactivity` starts from the wallet's transaction inventory and nests every recorded
+/// output, including internal ones. A transaction with no visible outputs is represented
+/// explicitly with `visibleOutputCount: 0`.
+///
+/// Parameters mirror `z_listtransactions`' first five positional arguments and add a confirmation
+/// floor:
+/// - `count` (default 10) and `from` (default 0): transaction-level pagination. `from` skips
+///   that many transactions from the newest end; the returned page is ordered oldest-to-newest,
+///   matching the existing history RPCs. Negative values are `-8`, non-integers `-3`.
+/// - `includeWatchonly` (default false): accepted and type-checked for compatibility, then
+///   ignored. zecd has wallet-level watch-only wallets, not per-address watch-only entries, and
+///   every transaction recorded by the wallet is included regardless of this flag.
+/// - `start_height` (inclusive) / `end_height` (exclusive): mined-height bounds with the same
+///   semantics as `z_listtransactions`; unmined transactions are included only when
+///   `end_height` is omitted/null. An inverted range is `-8`.
+/// - `minconf` (optional): a non-negative confirmation floor applied to the same confirmation
+///   count this method reports (mined heights anchored to `fully_scanned`, pending `0`, expired
+///   `-1`). Omitted/null includes every status, including expired; `0` includes pending and
+///   mined but excludes expired; `1+` requires confirmed transactions. Negative values are `-8`.
+///
+/// Each result object carries exact zatoshi integer fields:
+/// `accountBalanceDeltaZat` (signed net effect on this account, including fee),
+/// `totalSpentZat`, `totalReceivedZat`, and `feePaidZat` (positive whole-transaction fee, absent
+/// when unknown). `hasChange` and `isShielding` come from the wallet's `v_transactions` view;
+/// `isShielding` is a factual wallet classification, not a guess that every omitted transaction
+/// is a shielding transaction. Status/block/time fields match the legacy history RPCs
+/// (`status` is `"mined"`, `"waiting"`, or `"expired"`; `confirmations` is `-1` for expired;
+/// reorged-away transactions revert to pending until re-mined).
+///
+/// Each `outputs` element reports `pool`, `outindex`, positive `valueZat`, `fromWallet`/
+/// `toWallet` (relative to the selected account), `isChange` and `recipientKeyScope` (raw
+/// `v_tx_outputs` key-scope code: `0` external, `1` internal, `2` ephemeral, `-1` foreign),
+/// `isInternal` (the same change/internal rule legacy history filters on), and
+/// `visibleInHistory` (whether legacy history would emit an entry for that output). An `address`
+/// is present when the wallet recorded one. Memos are never included.
+///
+/// Ordering is the same total order as the history queries: `sort_height` (mined height, else a
+/// non-zero expiry height), then txid, with outputs ordered by `(pool, output index)`. A
+/// multi-output transaction yields one record, so pagination and unique transaction counts
+/// cannot be inflated by outputs.
+///
+/// The selected `/wallet/<name>` route (or default wallet) determines the account. There is no
+/// account argument; a database that would leave an unscoped read spanning multiple accounts is
+/// refused with a wallet error (`-4`) rather than merging balances or attributing activity
+/// ambiguously. The result is complete relative to what this wallet database recorded; it does
+/// not prove recovery of all external history, birthday/address/key coverage, or chain finality.
+pub(crate) fn z_listactivity(
+    state: &AppState,
+    wallet: Option<&str>,
+    req: &RpcRequest,
+) -> Result<Value, RpcError> {
+    let ActivityParams {
+        count,
+        from,
+        start_height,
+        end_height,
+        min_conf,
+    } = activity_params(req)?;
+    let handle = state.registry.get(wallet)?;
+    let scope = resolve_activity_scope(&handle.engine_dir, handle.account_scope())?;
+    if count == 0 {
+        return Ok(Value::Array(Vec::new()));
+    }
+    let st = handle.status();
+    let mut records = read::query_activity(
+        &handle.engine_dir,
+        scope,
+        &read::ActivityQuery {
+            start_height,
+            end_height,
+            offset: u64::try_from(from).unwrap_or(u64::MAX),
+            limit: Some(u64::try_from(count).unwrap_or(u64::MAX)),
+            newest_first: true,
+            min_conf,
+            fully_scanned: st.fully_scanned,
+        },
+    )?;
+    // Page is fetched newest-first (so `from` skips the newest transactions), then presented
+    // oldest-first like the other history RPCs.
+    records.reverse();
+    let network = handle.network;
+    let out: Vec<Value> = records
+        .iter()
+        .map(|rec| {
+            activity_json(
+                &network,
+                scope,
+                &st,
+                handle.first_seen_of(&rec.tx.txid_hex),
+                rec,
+            )
+        })
+        .collect();
+    Ok(Value::Array(out))
+}
+
 /// Coinbase maturity depth as the aggregations compare it (confirmation counts are `i64` here).
 /// The value itself is [`read::COINBASE_MATURITY`], the single source shared with the
 /// balance/listunspent SQL; consensus forbids spending a transparent coinbase output below it,
@@ -5386,5 +5644,523 @@ mod tests {
         // Change outputs are filtered out (no entries).
         let c = tx_with(0x0c, Some(50), false, &[(true, true, 5, true, 0)]);
         assert!(z_tx_entries(&NET, &c, 1, 0).is_empty());
+    }
+
+    #[test]
+    fn z_listactivity_params_validate_like_history_and_minconf() {
+        use crate::error::codes::{RPC_INVALID_PARAMETER, RPC_TYPE_ERROR};
+        let req = |params: Vec<Value>| RpcRequest::positional("z_listactivity", params);
+
+        assert_eq!(
+            activity_params(&req(vec![])).unwrap(),
+            ActivityParams {
+                count: 10,
+                from: 0,
+                start_height: None,
+                end_height: None,
+                min_conf: None,
+            }
+        );
+        assert_eq!(
+            activity_params(&req(vec![
+                json!(20),
+                json!(5),
+                json!(true),
+                json!(100),
+                json!(200),
+                json!(2)
+            ]))
+            .unwrap(),
+            ActivityParams {
+                count: 20,
+                from: 5,
+                start_height: Some(100),
+                end_height: Some(200),
+                min_conf: Some(2),
+            }
+        );
+        // Nulls are omitted/defaulted; a boolean includeWatchonly is accepted and ignored.
+        assert_eq!(
+            activity_params(&req(vec![
+                Value::Null,
+                Value::Null,
+                json!(false),
+                Value::Null,
+                Value::Null,
+                Value::Null
+            ]))
+            .unwrap(),
+            ActivityParams {
+                count: 10,
+                from: 0,
+                start_height: None,
+                end_height: None,
+                min_conf: None,
+            }
+        );
+
+        for (params, want_code) in [
+            (vec![json!(-1)], RPC_INVALID_PARAMETER),
+            (vec![json!(10), json!(-5)], RPC_INVALID_PARAMETER),
+            (vec![json!("ten")], RPC_TYPE_ERROR),
+            (vec![json!(10), json!("five")], RPC_TYPE_ERROR),
+            (vec![json!(10), json!(0), json!("yes")], RPC_TYPE_ERROR),
+            (
+                vec![json!(10), json!(0), json!(false), json!("soon")],
+                RPC_TYPE_ERROR,
+            ),
+            (
+                vec![json!(10), json!(0), json!(false), json!(-1)],
+                RPC_INVALID_PARAMETER,
+            ),
+            (
+                vec![json!(10), json!(0), json!(false), json!(50), json!(10)],
+                RPC_INVALID_PARAMETER,
+            ),
+            (
+                vec![
+                    json!(10),
+                    json!(0),
+                    json!(false),
+                    Value::Null,
+                    Value::Null,
+                    json!(-1),
+                ],
+                RPC_INVALID_PARAMETER,
+            ),
+            (
+                vec![
+                    json!(10),
+                    json!(0),
+                    json!(false),
+                    Value::Null,
+                    Value::Null,
+                    json!("two"),
+                ],
+                RPC_TYPE_ERROR,
+            ),
+        ] {
+            let err = activity_params(&req(params.clone())).unwrap_err();
+            assert_eq!(
+                err.code, want_code,
+                "params {params:?} should be code {want_code}: {}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn z_listactivity_keeps_self_shielding_with_no_legacy_entries_explicit() {
+        let account = uuid::Uuid::from_u128(7);
+        let scope = read::AccountScope::Only(zcash_client_sqlite::AccountUuid::from_uuid(account));
+        let internal = TxOutputRecord {
+            pool: 3,
+            output_index: 0,
+            from_account: Some(account),
+            to_account: Some(account),
+            to_address: Some("u1internal".to_string()),
+            value: 100_000_000,
+            is_change: true,
+            recipient_key_scope: Some(1), // internal/change scope
+            memo: Some(b"secret memo".to_vec()),
+            diversifier_index: Some(0),
+        };
+        let mut record_tx = tx(Some(50), false, Some(10_000), vec![internal]);
+        record_tx.account_balance_delta = -10_000;
+        let rec = read::ActivityRecord {
+            tx: record_tx,
+            total_spent: 100_010_000,
+            total_received: 100_000_000,
+            has_change: true,
+            is_shielding: true,
+        };
+
+        // The legacy per-output renderers both drop this transaction entirely: every output is
+        // internal/change. This is the mechanism that makes an audit export built on
+        // z_listtransactions miss a wallet-inventory transaction.
+        assert!(tx_entries(&NET, &rec.tx, 1, 0, None).is_empty());
+        assert!(z_tx_entries(&NET, &rec.tx, 1, 0).is_empty());
+
+        let st = status(52);
+        let v = activity_json(&NET, scope, &st, None, &rec);
+        assert_eq!(v["txid"], json!(rec.tx.txid_hex));
+        assert_eq!(v["status"], json!("mined"));
+        assert_eq!(v["confirmations"], json!(3));
+        assert_eq!(v["accountBalanceDeltaZat"], json!(-10_000));
+        assert_eq!(v["totalSpentZat"], json!(100_010_000));
+        assert_eq!(v["totalReceivedZat"], json!(100_000_000));
+        assert_eq!(v["feePaidZat"], json!(10_000));
+        assert_eq!(v["hasChange"], json!(true));
+        assert_eq!(v["isShielding"], json!(true));
+        assert_eq!(v["visibleOutputCount"], json!(0));
+        assert_eq!(v["outputs"].as_array().unwrap().len(), 1);
+        let out = &v["outputs"][0];
+        assert_eq!(out["pool"], json!("orchard"));
+        assert_eq!(out["outindex"], json!(0));
+        assert_eq!(out["valueZat"], json!(100_000_000));
+        assert_eq!(out["fromWallet"], json!(true));
+        assert_eq!(out["toWallet"], json!(true));
+        assert_eq!(out["isChange"], json!(true));
+        assert_eq!(out["recipientKeyScope"], json!(1));
+        assert_eq!(out["isInternal"], json!(true));
+        assert_eq!(out["visibleInHistory"], json!(false));
+        assert_eq!(out["address"], json!("u1internal"));
+        // No fabricated output-oriented legacy values and no memo data on the audit surface.
+        for legacy in [
+            "category",
+            "amount",
+            "amountZat",
+            "outgoing",
+            "change",
+            "fee",
+        ] {
+            assert!(
+                out.get(legacy).is_none(),
+                "unexpected legacy field {legacy}"
+            );
+        }
+        let serialized = serde_json::to_string(&v).unwrap();
+        assert!(!serialized.contains("memo"), "memo leaked: {serialized}");
+        assert!(
+            !serialized.contains("secret memo"),
+            "memo body leaked: {serialized}"
+        );
+
+        // A wallet-involved spend with no recorded output rows at all is still represented,
+        // explicitly with an empty output array and zero visible count.
+        let mut spend_only = tx(None, false, None, vec![]);
+        spend_only.account_balance_delta = -123;
+        let rec = read::ActivityRecord {
+            tx: spend_only,
+            total_spent: 123,
+            total_received: 0,
+            has_change: false,
+            is_shielding: false,
+        };
+        assert!(tx_entries(&NET, &rec.tx, 0, 0, None).is_empty());
+        assert!(z_tx_entries(&NET, &rec.tx, 0, 0).is_empty());
+        let v = activity_json(&NET, scope, &status(52), None, &rec);
+        assert_eq!(v["outputs"], json!([]));
+        assert_eq!(v["visibleOutputCount"], json!(0));
+        assert_eq!(v["accountBalanceDeltaZat"], json!(-123));
+        assert_eq!(v["totalSpentZat"], json!(123));
+        assert_eq!(v["totalReceivedZat"], json!(0));
+    }
+
+    #[test]
+    fn z_listactivity_renders_external_activity_exact_integers_and_status() {
+        let scope = read::AccountScope::Any;
+        let st = status(100);
+
+        // Ordinary external receipt: positive delta, one visible external output.
+        let mut receive = tx(
+            Some(60),
+            false,
+            None,
+            vec![TxOutputRecord {
+                pool: 0,
+                output_index: 1,
+                from_account: None,
+                to_account: Some(uuid::Uuid::from_u128(1)),
+                to_address: Some("tmReceiver".to_string()),
+                value: 150_000_000,
+                is_change: false,
+                recipient_key_scope: Some(read::EXTERNAL_KEY_SCOPE),
+                memo: None,
+                diversifier_index: None,
+            }],
+        );
+        receive.account_balance_delta = 150_000_000;
+        let rec = read::ActivityRecord {
+            tx: receive,
+            total_spent: 0,
+            total_received: 150_000_000,
+            has_change: false,
+            is_shielding: false,
+        };
+        let v = activity_json(&NET, scope, &st, Some(1_700_000_123), &rec);
+        assert_eq!(v["status"], json!("mined"));
+        assert_eq!(v["confirmations"], json!(41));
+        assert_eq!(v["blockheight"], json!(60));
+        assert_eq!(v["accountBalanceDeltaZat"], json!(150_000_000));
+        assert_eq!(v["visibleOutputCount"], json!(1));
+        assert!(v.get("feePaidZat").is_none(), "no fee for a pure receive");
+        assert_eq!(v["outputs"][0]["fromWallet"], json!(false));
+        assert_eq!(v["outputs"][0]["toWallet"], json!(true));
+        assert_eq!(v["outputs"][0]["isInternal"], json!(false));
+        assert_eq!(v["outputs"][0]["visibleInHistory"], json!(true));
+        assert_eq!(v["outputs"][0]["address"], json!("tmReceiver"));
+        assert_eq!(v["isShielding"], json!(false));
+
+        // Explicit transparent-to-shielded payment: a visible shielded output can coexist with
+        // the wallet view's isShielding=false flag (an explicit non-change sent payment is
+        // recorded). The renderer copies the view metadata rather than inferring from the pool.
+        let mut explicit_shielded = tx(
+            Some(61),
+            false,
+            Some(10_000),
+            vec![TxOutputRecord {
+                pool: 3,
+                output_index: 0,
+                from_account: Some(uuid::Uuid::from_u128(1)),
+                to_account: Some(uuid::Uuid::from_u128(1)),
+                to_address: Some("u1ExampleExternal".to_string()),
+                value: 150_000_000,
+                is_change: false,
+                recipient_key_scope: Some(read::EXTERNAL_KEY_SCOPE),
+                memo: None,
+                diversifier_index: Some(1),
+            }],
+        );
+        explicit_shielded.account_balance_delta = -10_000;
+        let rec = read::ActivityRecord {
+            tx: explicit_shielded,
+            total_spent: 150_010_000,
+            total_received: 150_000_000,
+            has_change: false,
+            is_shielding: false,
+        };
+        let v = activity_json(&NET, scope, &st, Some(1_700_000_125), &rec);
+        assert_eq!(v["isShielding"], json!(false));
+        assert_eq!(v["visibleOutputCount"], json!(1));
+        assert_eq!(v["accountBalanceDeltaZat"], json!(-10_000));
+        assert_eq!(v["outputs"][0]["pool"], json!("orchard"));
+        assert_eq!(v["outputs"][0]["fromWallet"], json!(true));
+        assert_eq!(v["outputs"][0]["toWallet"], json!(true));
+        assert_eq!(v["outputs"][0]["isInternal"], json!(false));
+        assert_eq!(v["outputs"][0]["visibleInHistory"], json!(true));
+
+        // Ordinary external send, unmined: exact signed delta and positive fee magnitude.
+        let mut send = tx(
+            None,
+            false,
+            Some(10_000),
+            vec![TxOutputRecord {
+                pool: 0,
+                output_index: 0,
+                from_account: Some(uuid::Uuid::from_u128(1)),
+                to_account: None,
+                to_address: Some("tmDestination".to_string()),
+                value: 150_000_000,
+                is_change: false,
+                recipient_key_scope: None,
+                memo: None,
+                diversifier_index: None,
+            }],
+        );
+        send.account_balance_delta = -150_010_000;
+        let rec = read::ActivityRecord {
+            tx: send,
+            total_spent: 150_010_000,
+            total_received: 0,
+            has_change: false,
+            is_shielding: false,
+        };
+        let v = activity_json(&NET, scope, &st, Some(1_700_000_124), &rec);
+        assert_eq!(v["status"], json!("waiting"));
+        assert_eq!(v["confirmations"], json!(0));
+        assert_eq!(v["trusted"], json!(true));
+        assert_eq!(v["accountBalanceDeltaZat"], json!(-150_010_000));
+        assert_eq!(v["feePaidZat"], json!(10_000));
+        assert_eq!(v["time"], json!(1_700_000_124));
+        assert_eq!(v["timereceived"], json!(1_700_000_124));
+        assert!(v.get("blockhash").is_none());
+        assert_eq!(v["outputs"][0]["fromWallet"], json!(true));
+        assert_eq!(v["outputs"][0]["toWallet"], json!(false));
+        assert_eq!(v["outputs"][0]["visibleInHistory"], json!(true));
+
+        // Expired unmined activity stays present and reports the legacy conflicted signal.
+        let mut expired = rec.clone();
+        expired.tx.mined_height = None;
+        expired.tx.block_hash = None;
+        expired.tx.block_time = None;
+        expired.tx.tx_index = None;
+        expired.tx.expired_unmined = true;
+        let v = activity_json(&NET, scope, &st, None, &expired);
+        assert_eq!(v["status"], json!("expired"));
+        assert_eq!(v["confirmations"], json!(-1));
+        assert_eq!(v["trusted"], json!(false));
+
+        // A reorged-away transaction is just unmined again: waiting, 0 conf, no block fields.
+        let mut reorged = rec;
+        reorged.tx.mined_height = None;
+        reorged.tx.block_hash = None;
+        reorged.tx.block_time = None;
+        reorged.tx.tx_index = None;
+        let v = activity_json(&NET, scope, &st, None, &reorged);
+        assert_eq!(v["status"], json!("waiting"));
+        assert_eq!(v["confirmations"], json!(0));
+        assert!(v.get("blockhash").is_none());
+        assert!(v.get("blocktime").is_none());
+    }
+
+    #[test]
+    fn z_listactivity_classifies_outputs_from_wallet_metadata_not_amount() {
+        let account = uuid::Uuid::from_u128(1);
+        let other = uuid::Uuid::from_u128(2);
+        let scope = read::AccountScope::Only(zcash_client_sqlite::AccountUuid::from_uuid(account));
+        let out = |pool: i64,
+                   from: Option<uuid::Uuid>,
+                   to: Option<uuid::Uuid>,
+                   value: i64,
+                   is_change: bool,
+                   scope_code: Option<i64>| TxOutputRecord {
+            pool,
+            output_index: 0,
+            from_account: from,
+            to_account: to,
+            to_address: Some("addr".to_string()),
+            value,
+            is_change,
+            recipient_key_scope: scope_code,
+            memo: None,
+            diversifier_index: None,
+        };
+        let check = |o: TxOutputRecord,
+                     want_from: bool,
+                     want_to: bool,
+                     want_internal: bool,
+                     want_visible: bool| {
+            let (v, visible) = activity_output_json(&NET, scope, &o);
+            assert_eq!(v["fromWallet"], json!(want_from), "{v}");
+            assert_eq!(v["toWallet"], json!(want_to), "{v}");
+            assert_eq!(v["isInternal"], json!(want_internal), "{v}");
+            assert_eq!(v["visibleInHistory"], json!(want_visible), "{v}");
+            assert_eq!(visible, want_visible);
+            assert_eq!(v["valueZat"], json!(o.value));
+        };
+
+        // External receive and send, including a zero-valued external output: visibility is
+        // driven by key scope/change metadata, never by amount.
+        check(
+            out(0, None, Some(account), 0, false, Some(0)),
+            false,
+            true,
+            false,
+            true,
+        );
+        check(
+            out(3, Some(account), None, 123, false, None),
+            true,
+            false,
+            false,
+            true,
+        );
+        // Transparent change is hidden even though is_change is always false for transparent
+        // rows; the internal key scope is the factual signal.
+        check(
+            out(0, Some(account), Some(account), 123, false, Some(1)),
+            true,
+            true,
+            true,
+            false,
+        );
+        // Shielded self-payment to the wallet's own external address stays visible despite
+        // librustzcash's is_change flag.
+        check(
+            out(3, Some(account), Some(account), 123, true, Some(0)),
+            true,
+            true,
+            false,
+            true,
+        );
+        // Imported/foreign and ephemeral scopes are internal for legacy visibility purposes.
+        check(
+            out(0, Some(account), Some(account), 123, false, Some(-1)),
+            true,
+            true,
+            true,
+            false,
+        );
+        check(
+            out(0, Some(account), Some(account), 123, false, Some(2)),
+            true,
+            true,
+            true,
+            false,
+        );
+        // A cross-account output row is attributed to the selected account only, not to every
+        // account UUID present on the merged v_tx_outputs row.
+        check(
+            out(3, Some(other), Some(account), 50, false, Some(0)),
+            false,
+            true,
+            false,
+            true,
+        );
+        check(
+            out(3, Some(account), Some(other), 50, false, Some(0)),
+            true,
+            false,
+            false,
+            true,
+        );
+    }
+
+    #[test]
+    fn z_listactivity_rejects_unscoped_multi_account_database() {
+        use secrecy::SecretVec;
+        use zcash_client_backend::data_api::chain::ChainState;
+        use zcash_client_backend::data_api::{AccountBirthday, WalletWrite as _};
+        use zcash_primitives::block::BlockHash;
+        use zcash_protocol::consensus::BlockHeight;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = crate::wallet::open::init_dbs(crate::network::regtest(), dir.path()).unwrap();
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(BlockHeight::from_u32(0), BlockHash([0u8; 32])),
+            None,
+        );
+        db.create_account("a", &SecretVec::new(vec![7u8; 64]), &birthday, None)
+            .unwrap();
+        db.create_account("b", &SecretVec::new(vec![8u8; 64]), &birthday, None)
+            .unwrap();
+        drop(db);
+
+        let err = resolve_activity_scope(dir.path(), read::AccountScope::Any).unwrap_err();
+        assert_eq!(err.code, crate::error::codes::RPC_WALLET_ERROR);
+        assert!(err.message.contains("multiple accounts"), "{}", err.message);
+        // NoAccount has no rows to disambiguate and stays empty; Any's guard is specifically an
+        // unscoped multi-account refusal.
+        assert_eq!(
+            resolve_activity_scope(dir.path(), read::AccountScope::NoAccount).unwrap(),
+            read::AccountScope::NoAccount
+        );
+    }
+
+    #[test]
+    fn z_listactivity_preserves_large_exact_ints_without_float_rounding() {
+        let mut t = tx(
+            Some(10),
+            false,
+            Some(100_000_001),
+            vec![out(true, false, 2_100_000_000_000_000, Some("dest"), false)],
+        );
+        t.account_balance_delta = -2_100_000_000_100_000_001;
+        let rec = read::ActivityRecord {
+            tx: t,
+            total_spent: 2_100_000_000_100_000_001,
+            total_received: 0,
+            has_change: false,
+            is_shielding: false,
+        };
+        let v = activity_json(&NET, read::AccountScope::Any, &status(10), None, &rec);
+        assert_eq!(
+            v["accountBalanceDeltaZat"].as_i64(),
+            Some(-2_100_000_000_100_000_001)
+        );
+        assert_eq!(v["totalSpentZat"].as_i64(), Some(2_100_000_000_100_000_001));
+        assert_eq!(v["feePaidZat"].as_i64(), Some(100_000_001));
+        assert_eq!(
+            v["outputs"][0]["valueZat"].as_i64(),
+            Some(2_100_000_000_000_000)
+        );
+        let text = serde_json::to_string(&v).unwrap();
+        assert!(text.contains("-2100000000100000001"), "{text}");
+        assert!(text.contains("2100000000100000001"), "{text}");
+        assert!(
+            !text.contains("e+"),
+            "exponent notation would risk float rounding: {text}"
+        );
     }
 }

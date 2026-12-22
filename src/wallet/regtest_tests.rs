@@ -2087,6 +2087,619 @@ fn tx_count_matches_the_view_it_replaces() {
     }
 }
 
+/// Full-activity enumeration over a real migrated wallet schema: one record per wallet-involved
+/// transaction, including a transparent-to-shielded self-shielding transaction whose only output
+/// is internal change and which legacy per-output history drops entirely.
+///
+/// Also pins transaction-level accounting, multi-output deduplication, scoped account isolation
+/// (including a transaction touching two accounts), non-wallet exclusion, height/confirmation
+/// filters, deterministic pagination, and memo suppression.
+#[test]
+fn query_activity_covers_inventory_and_filters() {
+    let net = network::regtest();
+    let dir = tempfile::tempdir().unwrap();
+    let engine_dir = dir.path();
+    let mut db = open::init_dbs(net, engine_dir).expect("init regtest dbs");
+    let account_a = db
+        .create_account("a", &test_seed(), &genesis_birthday(), None)
+        .expect("create account a")
+        .0;
+    let account_b = db
+        .create_account("b", &foreign_seed(), &genesis_birthday(), None)
+        .expect("create account b")
+        .0;
+    drop(db);
+
+    let conn = rusqlite::Connection::open(open::data_db_path(engine_dir)).unwrap();
+    let ids: Vec<i64> = conn
+        .prepare("SELECT id FROM accounts ORDER BY id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    let (a_id, b_id) = (ids[0], ids[1]);
+    let addr_a: i64 = conn
+        .query_row(
+            "SELECT id FROM addresses WHERE account_id = ?1 AND key_scope = 0 LIMIT 1",
+            [a_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let addr_b: i64 = conn
+        .query_row(
+            "SELECT id FROM addresses WHERE account_id = ?1 AND key_scope = 0 LIMIT 1",
+            [b_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    use rusqlite::OptionalExtension as _;
+    let addr_a_internal: i64 = conn
+        .query_row(
+            "SELECT id FROM addresses WHERE account_id = ?1 AND key_scope = 1 LIMIT 1",
+            [a_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap()
+        .unwrap_or_else(|| {
+            conn.execute(
+                "INSERT INTO addresses
+                     (account_id, key_scope, diversifier_index_be, address, receiver_flags)
+                 VALUES (?1, 1, ?2, 'u1internal', 0)",
+                rusqlite::params![
+                    a_id,
+                    vec![0u8; 10].into_iter().chain([1]).collect::<Vec<_>>()
+                ],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        });
+    conn.execute(
+        "INSERT INTO blocks (height, hash, time, sapling_tree)
+         VALUES (100, ?1, 1700000000, X'00')",
+        [vec![0xaa; 32]],
+    )
+    .unwrap();
+
+    let put_tx =
+        |id: i64, tag: u8, mined: Option<u32>, expiry: u32, fee: Option<i64>, observed: u32| {
+            conn.execute(
+                "INSERT INTO transactions
+                 (id_tx, txid, mined_height, tx_index, expiry_height, min_observed_height, fee)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    id,
+                    vec![tag; 32],
+                    mined,
+                    mined.map(|_| 1u32),
+                    expiry,
+                    observed,
+                    fee
+                ],
+            )
+            .unwrap();
+        };
+    let put_orchard = |id_tx: i64,
+                       action: i64,
+                       acct: i64,
+                       value: i64,
+                       is_change: i64,
+                       addr: i64,
+                       scope: i64,
+                       memo: Option<Vec<u8>>,
+                       nf_tag: u8| {
+        conn.execute(
+            "INSERT INTO orchard_received_notes
+                 (transaction_id, action_index, account_id, diversifier, value, rho, rseed, nf,
+                  is_change, memo, address_id, recipient_key_scope)
+             VALUES (?1, ?2, ?3, X'00', ?4, X'00', X'00', ?5, ?6, ?7, ?8, ?9)",
+            rusqlite::params![
+                id_tx,
+                action,
+                acct,
+                value,
+                vec![nf_tag; 32],
+                is_change,
+                memo,
+                addr,
+                scope
+            ],
+        )
+        .unwrap();
+    };
+    let put_tout =
+        |id_tx: i64, output_index: i64, acct: i64, value: i64, addr: i64, address: &str| -> i64 {
+            conn.execute(
+                "INSERT INTO transparent_received_outputs
+                 (transaction_id, output_index, account_id, address, script, value_zat,
+                  address_id)
+             VALUES (?1, ?2, ?3, ?4, X'00', ?5, ?6)",
+                rusqlite::params![id_tx, output_index, acct, address, value, addr],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+
+    // tx1: A's transparent funding (two outputs, one later shielded, one later sent to B).
+    put_tx(1, 0xa1, Some(90), 0, None, 0);
+    let tout0 = put_tout(1, 0, a_id, 100_000_000, addr_a, "tmInput0");
+    let tout1 = put_tout(1, 1, a_id, 1_000, addr_a, "tmInput1");
+
+    // tx2: A's t->z self-shield: transparent input spent, one shielded internal/change output.
+    //             spent 100000000 - received 99990000 = -10000, which is exactly the fee.
+    put_tx(2, 0xa2, Some(100), 0, Some(10_000), 0);
+    conn.execute(
+        "INSERT INTO transparent_received_output_spends
+             (transparent_received_output_id, transaction_id)
+         VALUES (?1, 2)",
+        [tout0],
+    )
+    .unwrap();
+    put_orchard(
+        2,
+        0,
+        a_id,
+        99_990_000,
+        1,
+        addr_a_internal,
+        1,
+        Some(vec![0x62]),
+        0x11,
+    );
+
+    // tx3: an ordinary external receive on A, then tx4 spends it with two external outputs.
+    put_tx(3, 0xa4, Some(110), 0, None, 0);
+    conn.execute(
+        "INSERT INTO sapling_received_notes
+             (transaction_id, output_index, account_id, diversifier, value, rcm, nf,
+              is_change, memo, address_id, recipient_key_scope)
+         VALUES (3, 0, ?1, X'00', 500, X'00', ?2, 0, X'61', ?3, 0)",
+        rusqlite::params![a_id, vec![0x31u8; 32], addr_a],
+    )
+    .unwrap();
+    let sapling_tx3 = conn.last_insert_rowid();
+    put_tx(4, 0xa5, Some(120), 0, Some(200), 0);
+    conn.execute(
+        "INSERT INTO sapling_received_note_spends (sapling_received_note_id, transaction_id)
+         VALUES (?1, 4)",
+        [sapling_tx3],
+    )
+    .unwrap();
+    for (index, value, to) in [(0i64, 100i64, "tmOut1"), (1, 200, "tmOut2")] {
+        conn.execute(
+            "INSERT INTO sent_notes
+                 (transaction_id, output_pool, output_index, from_account_id, to_address, value,
+                  memo)
+             VALUES (4, 0, ?1, ?2, ?3, ?4, NULL)",
+            rusqlite::params![index, a_id, to, value],
+        )
+        .unwrap();
+    }
+
+    // tx5: pending (unmined, expiry still future); tx6: expired unmined (expiry <= tip).
+    put_tx(5, 0xa6, None, 200, None, 121);
+    put_orchard(5, 0, a_id, 700, 0, addr_a, 0, None, 0x15);
+    put_tx(6, 0xa7, None, 95, None, 90);
+    put_orchard(6, 0, a_id, 300, 0, addr_a, 0, None, 0x16);
+
+    // tx7: mined above the fully-scanned height passed to the read (0 reported confirmations).
+    put_tx(7, 0xa8, Some(105), 0, None, 0);
+    put_orchard(7, 0, a_id, 400, 0, addr_a, 0, None, 0x17);
+
+    // tx8: B's own external receive.
+    put_tx(8, 0xb1, Some(100), 0, None, 0);
+    put_orchard(8, 0, b_id, 800, 0, addr_b, 0, None, 0x18);
+
+    // tx9: a stored transaction with no wallet involvement at all.
+    put_tx(9, 0x99, Some(100), 0, None, 0);
+
+    // tx10: another A receive at height 100, forcing a same-height txid tie with tx2.
+    put_tx(10, 0xa3, Some(100), 0, None, 0);
+    put_orchard(10, 0, a_id, 123, 0, addr_a, 0, None, 0x19);
+
+    // tx11: A spends a transparent output and pays B (one merged cross-account output row).
+    put_tx(11, 0xaa, Some(125), 0, Some(100), 0);
+    conn.execute(
+        "INSERT INTO transparent_received_output_spends
+             (transparent_received_output_id, transaction_id)
+         VALUES (?1, 11)",
+        [tout1],
+    )
+    .unwrap();
+    put_orchard(11, 0, b_id, 900, 0, addr_b, 0, None, 0x1a);
+    conn.execute(
+        "INSERT INTO sent_notes
+             (transaction_id, output_pool, output_index, from_account_id, to_address, value,
+              memo)
+         VALUES (11, 3, 0, ?1, 'u1B', 900, NULL)",
+        [a_id],
+    )
+    .unwrap();
+    drop(conn);
+
+    let txid = |tag: u8| format!("{tag:02x}").repeat(32);
+    let only_a = read::AccountScope::Only(account_a);
+    let only_b = read::AccountScope::Only(account_b);
+    let all_a = read::query_activity(engine_dir, only_a, &read::ActivityQuery::default())
+        .expect("query_activity A");
+    let all_txids: Vec<&str> = all_a.iter().map(|r| r.tx.txid_hex.as_str()).collect();
+
+    // One record per wallet-involved transaction, matching the wallet inventory count.
+    assert_eq!(all_a.len(), 9, "A's wallet inventory: {all_txids:?}");
+    assert_eq!(
+        all_a.len() as u64,
+        read::tx_count(engine_dir, only_a).unwrap()
+    );
+    let unique: std::collections::BTreeSet<&str> = all_txids.iter().copied().collect();
+    assert_eq!(
+        unique.len(),
+        all_a.len(),
+        "duplicate tx records: {all_txids:?}"
+    );
+    assert!(all_txids.contains(&txid(0xa2).as_str()));
+    assert!(
+        !all_txids.contains(&txid(0xb1).as_str()),
+        "B-only tx leaked"
+    );
+    assert!(
+        !all_txids.contains(&txid(0x99).as_str()),
+        "non-wallet tx leaked"
+    );
+
+    // tx2: zero-visible legacy transaction is present with exact fee/delta and internal output.
+    let t2 = all_a
+        .iter()
+        .find(|r| r.tx.txid_hex == txid(0xa2))
+        .expect("self-shield tx present");
+    assert_eq!(t2.tx.account_balance_delta, -10_000);
+    assert_eq!(t2.tx.fee_paid, Some(10_000));
+    assert_eq!(t2.total_spent, 100_000_000);
+    assert_eq!(t2.total_received, 99_990_000);
+    assert!(t2.has_change);
+    assert!(t2.is_shielding, "wallet view classifies t->z self-shield");
+    assert_eq!(t2.tx.outputs.len(), 1);
+    let out2 = &t2.tx.outputs[0];
+    assert_eq!(out2.pool, 3);
+    assert_eq!(out2.value, 99_990_000);
+    assert!(out2.is_change);
+    assert_eq!(out2.recipient_key_scope, Some(1));
+    assert!(out2.is_internal_change());
+    assert!(out2.memo.is_none(), "activity read must never load memos");
+
+    // tx4: two outputs stay one transaction record; exact fee/delta.
+    let t4 = all_a
+        .iter()
+        .find(|r| r.tx.txid_hex == txid(0xa5))
+        .expect("two-output send present");
+    assert_eq!(t4.tx.outputs.len(), 2);
+    assert_eq!(t4.tx.account_balance_delta, -500);
+    assert_eq!(t4.tx.fee_paid, Some(200));
+    assert_eq!(t4.total_spent, 500);
+    assert_eq!(t4.total_received, 0);
+    assert!(!t4.is_shielding);
+
+    // tx11 from A's side: one record, the merged A->B output is attributed to A as sender.
+    let t11a = all_a
+        .iter()
+        .find(|r| r.tx.txid_hex == txid(0xaa))
+        .expect("cross-account tx present for A");
+    assert_eq!(t11a.tx.account_balance_delta, -1_000);
+    assert_eq!(t11a.tx.fee_paid, Some(100));
+    assert_eq!(t11a.tx.outputs.len(), 1);
+    assert_eq!(
+        t11a.tx.outputs[0].from_account,
+        Some(account_a.expose_uuid())
+    );
+    assert_eq!(t11a.tx.outputs[0].to_account, Some(account_b.expose_uuid()));
+    assert_eq!(t11a.tx.outputs[0].recipient_key_scope, Some(0));
+    assert!(!t11a.tx.outputs[0].is_internal_change());
+
+    // B's scope sees only its own two transactions, with B's own delta for the same tx11.
+    let all_b = read::query_activity(engine_dir, only_b, &read::ActivityQuery::default())
+        .expect("query_activity B");
+    let b_txids: Vec<&str> = all_b.iter().map(|r| r.tx.txid_hex.as_str()).collect();
+    assert_eq!(b_txids.len(), 2, "B inventory: {b_txids:?}");
+    assert_eq!(
+        all_b.len() as u64,
+        read::tx_count(engine_dir, only_b).unwrap()
+    );
+    assert!(b_txids.contains(&txid(0xb1).as_str()));
+    assert!(b_txids.contains(&txid(0xaa).as_str()));
+    let t11b = all_b.iter().find(|r| r.tx.txid_hex == txid(0xaa)).unwrap();
+    assert_eq!(t11b.tx.account_balance_delta, 900);
+    assert_eq!(t11b.total_received, 900);
+    assert_eq!(t11b.tx.fee_paid, Some(100)); // whole-transaction fee, not reallocated
+    assert_eq!(t11b.tx.outputs.len(), 1);
+    assert_eq!(
+        t11b.tx.outputs[0].from_account,
+        Some(account_a.expose_uuid())
+    );
+    assert_eq!(t11b.tx.outputs[0].to_account, Some(account_b.expose_uuid()));
+
+    // Account-scope policy: no account is empty; unscoped over two accounts fails closed.
+    assert!(read::query_activity(
+        engine_dir,
+        read::AccountScope::NoAccount,
+        &read::ActivityQuery::default()
+    )
+    .unwrap()
+    .is_empty());
+    let err = read::query_activity(
+        engine_dir,
+        read::AccountScope::Any,
+        &read::ActivityQuery::default(),
+    )
+    .expect_err("multi-account unscoped activity must fail closed");
+    assert!(err.to_string().contains("2 accounts"), "{err}");
+
+    // Height bounds: [start, end), unmined included only when end is unbounded.
+    let in_range = |start, end| {
+        read::query_activity(
+            engine_dir,
+            only_a,
+            &read::ActivityQuery {
+                start_height: start,
+                end_height: end,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .into_iter()
+        .map(|r| r.tx.txid_hex)
+        .collect::<std::collections::BTreeSet<_>>()
+    };
+    let window = in_range(Some(100), Some(120));
+    assert_eq!(
+        window,
+        [txid(0xa2), txid(0xa3), txid(0xa8), txid(0xa4)]
+            .into_iter()
+            .collect()
+    );
+    let no_end = in_range(None, Some(121));
+    assert!(no_end.contains(&txid(0xa1)));
+    assert!(no_end.contains(&txid(0xa5)));
+    assert!(
+        !no_end.contains(&txid(0xa6)),
+        "unmined dropped with end_height"
+    );
+    assert!(
+        !no_end.contains(&txid(0xa7)),
+        "unmined dropped with end_height"
+    );
+    assert!(!no_end.contains(&txid(0xaa)), "height 125 >= end 121");
+    let open_start = in_range(Some(110), None);
+    assert!(open_start.contains(&txid(0xa4)));
+    assert!(
+        open_start.contains(&txid(0xa6)),
+        "unmined stays in open range"
+    );
+    assert!(open_start.contains(&txid(0xa7)));
+
+    // Confirmation floor uses the same arithmetic as the RPC: fully_scanned = 100.
+    let by_conf = |min_conf| {
+        read::query_activity(
+            engine_dir,
+            only_a,
+            &read::ActivityQuery {
+                min_conf,
+                fully_scanned: Some(100),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .into_iter()
+        .map(|r| r.tx.txid_hex)
+        .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(
+        by_conf(Some(1)),
+        [txid(0xa1), txid(0xa2), txid(0xa3)].into_iter().collect()
+    );
+    let conf0 = by_conf(Some(0));
+    assert!(conf0.contains(&txid(0xa6)), "pending has 0 confirmations");
+    assert!(!conf0.contains(&txid(0xa7)), "expired has -1 confirmation");
+    assert_eq!(
+        by_conf(Some(2)),
+        [txid(0xa1)].into_iter().collect(),
+        "only height 90 has >= 2 confirmations at fully_scanned 100"
+    );
+    assert!(by_conf(None).contains(&txid(0xa7)));
+
+    // Deterministic newest-first pagination visits each transaction exactly once and reverses
+    // to the full oldest-first order, including across the height-100 txid tie.
+    let full_newest = read::query_activity(
+        engine_dir,
+        only_a,
+        &read::ActivityQuery {
+            newest_first: true,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .into_iter()
+    .map(|r| r.tx.txid_hex)
+    .collect::<Vec<_>>();
+    let full_oldest = all_a
+        .iter()
+        .map(|r| r.tx.txid_hex.clone())
+        .collect::<Vec<_>>();
+    let mut reversed = full_newest.clone();
+    reversed.reverse();
+    assert_eq!(reversed, full_oldest);
+    for page_size in [1u64, 2, 4] {
+        let mut paged = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let page = read::query_activity(
+                engine_dir,
+                only_a,
+                &read::ActivityQuery {
+                    offset,
+                    limit: Some(page_size),
+                    newest_first: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            if page.is_empty() {
+                break;
+            }
+            paged.extend(page.into_iter().map(|r| r.tx.txid_hex));
+            offset += page_size;
+        }
+        assert_eq!(paged, full_newest, "pagination with page size {page_size}");
+    }
+
+    // Filtered pagination applies the confirmation floor before LIMIT/OFFSET, so pages remain
+    // exact rather than short.
+    let filtered_full = read::query_activity(
+        engine_dir,
+        only_a,
+        &read::ActivityQuery {
+            min_conf: Some(1),
+            fully_scanned: Some(100),
+            newest_first: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let filtered_first_page = read::query_activity(
+        engine_dir,
+        only_a,
+        &read::ActivityQuery {
+            min_conf: Some(1),
+            fully_scanned: Some(100),
+            newest_first: true,
+            limit: Some(2),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(filtered_first_page.len(), 2);
+    assert_eq!(
+        filtered_first_page
+            .iter()
+            .map(|r| r.tx.txid_hex.clone())
+            .collect::<Vec<_>>(),
+        filtered_full
+            .iter()
+            .take(2)
+            .map(|r| r.tx.txid_hex.clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+/// A transaction where the wallet only recorded a spend (no recorded output rows) is still an
+/// inventory transaction and is returned with an empty `outputs` array.
+#[test]
+fn query_activity_represents_spend_with_no_recorded_outputs() {
+    let net = network::regtest();
+    let dir = tempfile::tempdir().unwrap();
+    let engine_dir = dir.path();
+    let mut db = open::init_dbs(net, engine_dir).expect("init regtest dbs");
+    db.create_account("primary", &test_seed(), &genesis_birthday(), None)
+        .expect("create regtest account");
+    drop(db);
+    let conn = rusqlite::Connection::open(open::data_db_path(engine_dir)).unwrap();
+    let account_id: i64 = conn
+        .query_row("SELECT id FROM accounts LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    let address_id: i64 = conn
+        .query_row("SELECT id FROM addresses LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    conn.execute(
+        "INSERT INTO transactions
+             (id_tx, txid, mined_height, tx_index, expiry_height, min_observed_height)
+         VALUES (1, ?1, 100, 1, 0, 0), (2, ?2, 101, 1, 0, 0)",
+        rusqlite::params![vec![0x11u8; 32], vec![0x22u8; 32]],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO sapling_received_notes
+             (transaction_id, output_index, account_id, diversifier, value, rcm, nf,
+              is_change, memo, address_id, recipient_key_scope)
+         VALUES (1, 0, ?1, X'00', 5000, X'00', X'22', 0, NULL, ?2, 0)",
+        rusqlite::params![account_id, address_id],
+    )
+    .unwrap();
+    let note_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO sapling_received_note_spends (sapling_received_note_id, transaction_id)
+         VALUES (?1, 2)",
+        [note_id],
+    )
+    .unwrap();
+    drop(conn);
+
+    let account_uuid: Vec<u8> = rusqlite::Connection::open(open::data_db_path(engine_dir))
+        .unwrap()
+        .query_row("SELECT uuid FROM accounts LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    let account =
+        zcash_client_sqlite::AccountUuid::from_uuid(uuid::Uuid::from_slice(&account_uuid).unwrap());
+    let rows = read::query_activity(
+        engine_dir,
+        read::AccountScope::Only(account),
+        &read::ActivityQuery::default(),
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    let spend_only = rows
+        .iter()
+        .find(|r| r.tx.txid_hex == "22".repeat(32))
+        .expect("spend-only transaction present");
+    assert!(spend_only.tx.outputs.is_empty());
+    assert_eq!(spend_only.tx.account_balance_delta, -5000);
+    assert_eq!(spend_only.total_spent, 5000);
+    assert_eq!(spend_only.total_received, 0);
+    assert_eq!(
+        rows.len() as u64,
+        read::tx_count(engine_dir, read::AccountScope::Only(account)).unwrap()
+    );
+}
+
+/// The conventional single-account layout stays unscoped-addressable, while an account-less
+/// shard read (`NoAccount`) returns nothing rather than every account's rows.
+#[test]
+fn query_activity_accepts_single_account_unscoped() {
+    let net = network::regtest();
+    let dir = tempfile::tempdir().unwrap();
+    let engine_dir = dir.path();
+    let mut db = open::init_dbs(net, engine_dir).expect("init regtest dbs");
+    db.create_account("primary", &test_seed(), &genesis_birthday(), None)
+        .expect("create regtest account");
+    drop(db);
+    let conn = rusqlite::Connection::open(open::data_db_path(engine_dir)).unwrap();
+    let account_id: i64 = conn
+        .query_row("SELECT id FROM accounts LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    let address_id: i64 = conn
+        .query_row("SELECT id FROM addresses LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    populate_two_transactions(&conn, account_id, address_id);
+    drop(conn);
+
+    let any = read::query_activity(
+        engine_dir,
+        read::AccountScope::Any,
+        &read::ActivityQuery::default(),
+    )
+    .expect("single account Any is unambiguous");
+    assert_eq!(any.len(), 2);
+    assert_eq!(
+        any.len() as u64,
+        read::tx_count(engine_dir, read::AccountScope::Any).unwrap()
+    );
+    assert!(read::query_activity(
+        engine_dir,
+        read::AccountScope::NoAccount,
+        &read::ActivityQuery::default()
+    )
+    .unwrap()
+    .is_empty());
+}
+
 /// Populate two transactions' worth of outputs directly in librustzcash's tables.
 ///
 /// Nothing here needs to be cryptographically meaningful: what the tests over this fixture

@@ -102,6 +102,17 @@ impl AccountScope {
             AccountScope::NoAccount => true,
         }
     }
+
+    /// Whether `account` - a raw UUID as carried by [`TxOutputRecord`] - belongs to this scope.
+    /// Used to attribute an output's `from`/`to` sides relative to the selected account when a
+    /// fleet database holds other accounts' rows too.
+    pub(crate) fn includes(&self, account: Uuid) -> bool {
+        match self {
+            AccountScope::Any => true,
+            AccountScope::Only(only) => only.expose_uuid() == account,
+            AccountScope::NoAccount => false,
+        }
+    }
 }
 
 /// A SQL predicate restricting an account **UUID** column to the bound [`AccountScope`].
@@ -385,6 +396,18 @@ pub fn tx_count(engine_dir: &Path, scope: AccountScope) -> anyhow::Result<u64> {
         named_params! { ":scope_account": scope.param() },
         |r| r.get(0),
     )?;
+    Ok(n as u64)
+}
+
+/// Number of wallet accounts in the database. Used by account-scoped reads that cannot
+/// meaningfully aggregate several accounts into one answer.
+pub fn account_count(engine_dir: &Path) -> anyhow::Result<u64> {
+    let conn = open_conn(engine_dir)?;
+    account_count_conn(&conn)
+}
+
+fn account_count_conn(conn: &Connection) -> anyhow::Result<u64> {
+    let n: i64 = conn.query_row("SELECT COUNT(*) FROM accounts", [], |r| r.get(0))?;
     Ok(n as u64)
 }
 
@@ -1040,6 +1063,205 @@ pub fn query_transactions(
 /// want the whole history (`gettransaction.details` aggregation, tests).
 pub fn list_transactions(engine_dir: &Path, scope: AccountScope) -> anyhow::Result<Vec<TxRecord>> {
     query_transactions(engine_dir, scope, &TxQuery::default())
+}
+
+/// One transaction in the full-activity read model: the same account-scoped [`TxRecord`] the
+/// history RPCs use, plus the wallet view's transaction-level accounting metadata.
+///
+/// This is deliberately transaction-centric: one record per wallet-involved transaction, with
+/// every recorded output (including internal/change outputs) nested under [`Self::tx`]. It is
+/// built from the same `v_transactions` rows as `listtransactions`/`z_listtransactions`, so a
+/// transaction the legacy per-output renderers filter down to zero entries is still represented
+/// here.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ActivityRecord {
+    pub tx: TxRecord,
+    /// Total recorded value of this scoped account's outputs spent in this transaction, in
+    /// zatoshis (non-negative). Sourced from `v_transactions.total_spent`; it may be partial
+    /// when the wallet's discovery of the transaction is incomplete.
+    pub total_spent: i64,
+    /// Total recorded value of this scoped account's outputs received in this transaction,
+    /// including internal/change outputs, in zatoshis (non-negative). Sourced from
+    /// `v_transactions.total_received`; it may be partial when discovery is incomplete.
+    pub total_received: i64,
+    /// Whether the wallet recorded at least one received output marked as change
+    /// (`v_transactions.has_change`).
+    pub has_change: bool,
+    /// Whether the wallet's recorded notes and spends meet `v_transactions.is_shielding`'s
+    /// classification. This is a factual view flag, not an assertion that every transaction
+    /// omitted by legacy history is a shielding transaction.
+    pub is_shielding: bool,
+}
+
+/// Filter/pagination for [`query_activity`]. Mirrors [`TxQuery`]'s height and ordering
+/// contract, with an optional confirmation floor pushed into SQL so pagination stays exact
+/// when the filter is active.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct ActivityQuery {
+    /// Lowest mined height to include (inclusive); `None` imposes no lower bound. Unmined txs
+    /// are included only when `end_height` is also `None`, matching [`TxQuery`].
+    pub start_height: Option<u32>,
+    /// Exclusive upper mined-height bound; `None` imposes no upper bound (and admits unmined).
+    pub end_height: Option<u32>,
+    /// Transactions to skip after ordering (`LIMIT ... OFFSET`).
+    pub offset: u64,
+    /// Maximum transactions to return; `None` means all (`LIMIT -1`).
+    pub limit: Option<u64>,
+    /// Order newest-first (`sort_height DESC NULLS FIRST`) instead of oldest-first. Callers
+    /// applying Bitcoin-Core-style `from`/`count` paging request newest-first and reverse the
+    /// returned page when they want the oldest-first presentation existing history RPCs use.
+    pub newest_first: bool,
+    /// Optional minimum confirmation floor. Uses the same confirmation arithmetic as the
+    /// history RPCs: mined transactions are counted against `fully_scanned` (a height above it
+    /// reports 0), unmined transactions report 0, and expired-unmined transactions report -1.
+    /// `None` imposes no filter and therefore includes expired transactions; `Some(0)` keeps
+    /// pending and mined rows but excludes expired ones.
+    pub min_conf: Option<i64>,
+    /// The wallet's fully-scanned height, as published by `SyncStatus::fully_scanned`. Only
+    /// consulted when `min_conf` is set.
+    pub fully_scanned: Option<u32>,
+}
+
+/// The statement [`query_activity`] runs, for the requested direction. The inner queries keep
+/// the same height predicate and total order as [`tx_query_sql`]; the outer filter applies the
+/// optional confirmation floor *before* `LIMIT`/`OFFSET`, so a filtered page is never short just
+/// because low-confirmation rows were filtered after paging.
+fn activity_query_sql(newest_first: bool) -> String {
+    let account = scope_by_uuid("v.account_uuid");
+    let order = if newest_first {
+        "ORDER BY r.sort_height DESC NULLS FIRST, r.txid DESC"
+    } else {
+        "ORDER BY r.sort_height ASC NULLS LAST, r.txid ASC"
+    };
+    format!(
+        "SELECT r.* FROM (
+            SELECT q.*,
+                   CASE
+                       WHEN q.expired_unmined THEN -1
+                       WHEN :fully_scanned IS NOT NULL
+                            AND q.mined_height IS NOT NULL
+                            AND q.mined_height <= :fully_scanned
+                           THEN CAST(:fully_scanned AS INTEGER)
+                                - CAST(q.mined_height AS INTEGER) + 1
+                       ELSE 0
+                   END AS effective_confirmations
+            FROM (
+                SELECT {TX_COLS},
+                       v.total_spent AS total_spent,
+                       v.total_received AS total_received,
+                       v.has_change AS has_change,
+                       v.is_shielding AS is_shielding,
+                       COALESCE(
+                           v.mined_height,
+                           CASE WHEN v.expiry_height == 0 THEN NULL ELSE v.expiry_height END
+                       ) AS sort_height
+                {TX_FROM}
+                WHERE (:start_height IS NULL OR v.mined_height >= :start_height
+                       OR (v.mined_height IS NULL AND :end_height IS NULL))
+                  AND (:end_height IS NULL OR v.mined_height < :end_height)
+                  AND {account}
+            ) q
+        ) r
+        WHERE (:min_conf IS NULL OR r.effective_confirmations >= :min_conf)
+        {order}
+        LIMIT :limit OFFSET :offset"
+    )
+}
+
+/// Parse an activity row. `tx_from_row` reads its named columns from the wider row too, so the
+/// common transaction columns stay defined once in [`TX_COLS`].
+fn activity_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Option<i64>, ActivityRecord)> {
+    let (id_tx, tx) = tx_from_row(row)?;
+    Ok((
+        id_tx,
+        ActivityRecord {
+            tx,
+            total_spent: row.get("total_spent")?,
+            total_received: row.get("total_received")?,
+            has_change: row.get("has_change")?,
+            is_shielding: row.get("is_shielding")?,
+        },
+    ))
+}
+
+/// Every wallet-involved transaction matching `q`, each with all its recorded outputs
+/// (including internal/change outputs), in account scope.
+///
+/// The inventory is `v_transactions` - the same view `listtransactions`,
+/// `z_listtransactions`, `listsinceblock`, `gettransaction` and `getwalletinfo.txcount` read - so
+/// a transaction with no externally visible output rows is still returned; the caller decides
+/// how to present it. `load_outputs` is run with memos omitted unconditionally: this read model
+/// never carries memo data.
+///
+/// # Ordering and paging
+///
+/// The order is [`tx_query_sql`]'s total order: `sort_height` (mined height, else a non-zero
+/// expiry height), then internal-order `txid`, with within-transaction outputs ordered by
+/// `(output_pool, output_index)`. `offset`/`limit` apply to *transactions*, not output rows, so
+/// one transaction with many outputs cannot inflate or skip a page.
+///
+/// # Account scope
+///
+/// `AccountScope::Only` returns that account's transactions and outputs only. `AccountScope::Any`
+/// is accepted when the database holds at most one account (the conventional single-wallet
+/// case, and the empty pre-bootstrap case). If an unscoped read would span multiple accounts,
+/// this function fails closed rather than merging or attributing their balances ambiguously; RPC
+/// callers report that as a wallet error before calling here. `AccountScope::NoAccount` returns
+/// an empty result.
+///
+/// # Completeness
+///
+/// This is complete relative to the activity the wallet database has recorded. It does not prove
+/// recovery of all external wallet history, correct birthday/address/key coverage, or chain
+/// finality; callers must not present it as such.
+pub fn query_activity(
+    engine_dir: &Path,
+    scope: AccountScope,
+    q: &ActivityQuery,
+) -> anyhow::Result<Vec<ActivityRecord>> {
+    let conn = open_conn(engine_dir)?;
+    if matches!(scope, AccountScope::Any) {
+        let accounts = account_count_conn(&conn)?;
+        if accounts > 1 {
+            return Err(anyhow!(
+                "wallet database holds {accounts} accounts; a full-activity read requires a \
+                 single account scope"
+            ));
+        }
+    }
+    let mut stmt = conn.prepare(&activity_query_sql(q.newest_first))?;
+    let limit = q
+        .limit
+        .map(|n| i64::try_from(n).unwrap_or(i64::MAX))
+        .unwrap_or(-1);
+    let offset = i64::try_from(q.offset).unwrap_or(i64::MAX);
+    let rows = stmt.query_map(
+        named_params! {
+            ":start_height": q.start_height,
+            ":end_height": q.end_height,
+            ":scope_account": scope.param(),
+            ":limit": limit,
+            ":offset": offset,
+            ":min_conf": q.min_conf,
+            ":fully_scanned": q.fully_scanned,
+        },
+        activity_from_row,
+    )?;
+    let mut pending: Vec<(Option<i64>, ActivityRecord)> = Vec::new();
+    for r in rows {
+        pending.push(r?);
+    }
+    let mut records = Vec::with_capacity(pending.len());
+    for (id_tx, mut rec) in pending {
+        if let Some(id_tx) = id_tx {
+            // Never load memo bytes for the audit-oriented activity read.
+            rec.tx.outputs = load_outputs(&conn, scope, id_tx, true)?;
+        }
+        records.push(rec);
+    }
+    Ok(records)
 }
 
 /// A lightweight data source for the received-by aggregations

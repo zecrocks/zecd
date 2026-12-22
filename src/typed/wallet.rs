@@ -303,6 +303,75 @@ pub struct ZTransactionEntry {
     pub memo_str: Option<String>,
 }
 
+/// One output of a `z_listactivity` transaction (`rpc/wallet_methods.rs::activity_output_json`).
+///
+/// Values are exact positive zatoshis. `from_wallet`/`to_wallet` are relative to the selected
+/// wallet account; `recipient_key_scope` is the raw `v_tx_outputs` code (`0` external, `1`
+/// internal, `2` ephemeral, `-1` foreign; `None` when the output has no linked receive address).
+#[non_exhaustive]
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct WalletActivityOutput {
+    pub pool: String,
+    pub outindex: u32,
+    #[serde(rename = "valueZat")]
+    pub value_zat: i64,
+    #[serde(rename = "fromWallet")]
+    pub from_wallet: bool,
+    #[serde(rename = "toWallet")]
+    pub to_wallet: bool,
+    #[serde(rename = "isChange")]
+    pub is_change: bool,
+    #[serde(rename = "recipientKeyScope")]
+    pub recipient_key_scope: Option<i64>,
+    #[serde(rename = "isInternal")]
+    pub is_internal: bool,
+    #[serde(rename = "visibleInHistory")]
+    pub visible_in_history: bool,
+    pub address: Option<String>,
+}
+
+/// One `z_listactivity` transaction (`rpc/wallet_methods.rs::activity_json`): the full
+/// transaction-centric wallet activity record, including outputs legacy history omits.
+#[non_exhaustive]
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct WalletActivityEntry {
+    pub txid: String,
+    /// `"mined"`, `"waiting"`, or `"expired"`.
+    pub status: String,
+    /// `-1` for an expired unmined transaction; `0` for pending.
+    pub confirmations: i64,
+    /// Signed net effect on the selected account, in zatoshis, including the fee.
+    #[serde(rename = "accountBalanceDeltaZat")]
+    pub account_balance_delta_zat: i64,
+    /// Recorded value of the account's inputs spent, in zatoshis.
+    #[serde(rename = "totalSpentZat")]
+    pub total_spent_zat: i64,
+    /// Recorded value of the account's outputs received, including change, in zatoshis.
+    #[serde(rename = "totalReceivedZat")]
+    pub total_received_zat: i64,
+    /// Positive whole-transaction fee recorded by the wallet; absent when unknown.
+    #[serde(rename = "feePaidZat")]
+    pub fee_paid_zat: Option<i64>,
+    #[serde(rename = "hasChange")]
+    pub has_change: bool,
+    #[serde(rename = "isShielding")]
+    pub is_shielding: bool,
+    #[serde(rename = "visibleOutputCount")]
+    pub visible_output_count: u64,
+    pub outputs: Vec<WalletActivityOutput>,
+    pub blockhash: Option<String>,
+    pub blockheight: Option<u32>,
+    pub blockindex: Option<u32>,
+    pub blocktime: Option<i64>,
+    /// Present when non-zero.
+    pub expiryheight: Option<u32>,
+    /// Present for unmined transactions only.
+    pub trusted: Option<bool>,
+    pub walletconflicts: Vec<Value>,
+    pub time: i64,
+    pub timereceived: i64,
+}
+
 /// `listsinceblock` (`rpc/wallet_methods.rs::listsinceblock`). `removed` is always empty
 /// (reorged-away transactions are rescanned and re-reported, not tracked separately);
 /// `lastblock` is the cursor to feed back into the next call.
@@ -684,6 +753,36 @@ impl Client<'_> {
             end_height.map(|h| json!(h)),
         ]);
         self.call_typed("z_listtransactions", params).await
+    }
+
+    /// `z_listactivity ( count from includeWatchonly start_height end_height minconf )`: full
+    /// transaction-level wallet activity in the selected account scope.
+    ///
+    /// Unlike `z_listtransactions`, this returns one object per wallet-involved transaction
+    /// (with all outputs nested, including internal/change outputs), so a transaction omitted by
+    /// the legacy per-output view is still present. `count`/`from` paginate transactions
+    /// newest-first but return each page oldest-first; `minconf` is an optional non-negative
+    /// confirmation floor.
+    pub async fn z_list_activity(
+        &self,
+        count: Option<u32>,
+        from: Option<u32>,
+        start_height: Option<u32>,
+        end_height: Option<u32>,
+        minconf: Option<u32>,
+    ) -> Result<Vec<WalletActivityEntry>, ClientError> {
+        let params = Self::positional(vec![
+            count.map(|c| json!(c)),
+            from.map(|f| json!(f)),
+            // includeWatchonly: accepted and ignored, but it occupies the slot before the
+            // filters, so it must be filled in when any later argument is present.
+            (start_height.is_some() || end_height.is_some() || minconf.is_some())
+                .then_some(json!(false)),
+            start_height.map(|h| json!(h)),
+            end_height.map(|h| json!(h)),
+            minconf.map(|m| json!(m)),
+        ]);
+        self.call_typed("z_listactivity", params).await
     }
 
     /// `listsinceblock ( blockhash target_confirmations )`: the restart-safe payment poller.
@@ -1314,6 +1413,108 @@ mod z_list_unified_receivers_tests {
         let v: ZListUnifiedReceivers = serde_json::from_value(orchard_only).unwrap();
         assert!(v.orchard.is_some());
         assert!(v.p2pkh.is_none() && v.sapling.is_none());
+    }
+}
+
+#[cfg(test)]
+mod z_list_activity_tests {
+    use super::WalletActivityEntry;
+
+    /// The internal/change-only shape: no output is visible to legacy history, but the record
+    /// carries the exact fee, delta, wallet classification and nested internal output metadata.
+    #[test]
+    fn z_list_activity_decodes_internal_without_visible_outputs() {
+        let v = serde_json::json!({
+            "txid": "ab".repeat(32),
+            "status": "mined",
+            "confirmations": 3,
+            "time": 1_700_000_000,
+            "timereceived": 1_700_000_000,
+            "walletconflicts": [],
+            "blockhash": "ee".repeat(32),
+            "blockheight": 50,
+            "blockindex": 2,
+            "blocktime": 1_700_000_000,
+            "expiryheight": 60,
+            "accountBalanceDeltaZat": -10_000,
+            "totalSpentZat": 100_010_000,
+            "totalReceivedZat": 100_000_000,
+            "feePaidZat": 10_000,
+            "hasChange": true,
+            "isShielding": true,
+            "visibleOutputCount": 0,
+            "outputs": [{
+                "pool": "orchard",
+                "outindex": 0,
+                "valueZat": 100_000_000,
+                "fromWallet": true,
+                "toWallet": true,
+                "isChange": true,
+                "recipientKeyScope": 1,
+                "isInternal": true,
+                "visibleInHistory": false,
+                "address": "u1internal",
+            }],
+        });
+        let a: WalletActivityEntry = serde_json::from_value(v).unwrap();
+        assert_eq!(a.status, "mined");
+        assert_eq!(a.confirmations, 3);
+        assert_eq!(a.account_balance_delta_zat, -10_000);
+        assert_eq!(a.fee_paid_zat, Some(10_000));
+        assert_eq!(a.total_spent_zat, 100_010_000);
+        assert_eq!(a.total_received_zat, 100_000_000);
+        assert!(a.has_change && a.is_shielding);
+        assert_eq!(a.visible_output_count, 0);
+        assert_eq!(a.outputs.len(), 1);
+        let o = &a.outputs[0];
+        assert_eq!(o.pool, "orchard");
+        assert_eq!(o.value_zat, 100_000_000);
+        assert_eq!(o.recipient_key_scope, Some(1));
+        assert!(o.from_wallet && o.to_wallet && o.is_change && o.is_internal);
+        assert!(!o.visible_in_history);
+        assert_eq!(o.address.as_deref(), Some("u1internal"));
+    }
+
+    /// A pending external receipt with omitted optional fields still decodes (unknown fields
+    /// are ignored by serde, and absent fee/block fields stay `None`).
+    #[test]
+    fn z_list_activity_decodes_pending_and_ignores_unknown_fields() {
+        let v = serde_json::json!({
+            "txid": "cd".repeat(32),
+            "status": "waiting",
+            "confirmations": 0,
+            "time": 0,
+            "timereceived": 0,
+            "walletconflicts": [],
+            "accountBalanceDeltaZat": 250,
+            "totalSpentZat": 0,
+            "totalReceivedZat": 250,
+            "hasChange": false,
+            "isShielding": false,
+            "visibleOutputCount": 1,
+            "trusted": false,
+            "outputs": [{
+                "pool": "transparent",
+                "outindex": 0,
+                "valueZat": 250,
+                "fromWallet": false,
+                "toWallet": true,
+                "isChange": false,
+                "recipientKeyScope": 0,
+                "isInternal": false,
+                "visibleInHistory": true,
+                "address": "tmReceiver",
+            }],
+            "futureField": "ignored",
+        });
+        let a: WalletActivityEntry = serde_json::from_value(v).unwrap();
+        assert_eq!(a.status, "waiting");
+        assert_eq!(a.confirmations, 0);
+        assert_eq!(a.fee_paid_zat, None);
+        assert!(a.blockhash.is_none() && a.blockheight.is_none());
+        assert_eq!(a.trusted, Some(false));
+        assert_eq!(a.outputs[0].pool, "transparent");
+        assert_eq!(a.outputs[0].recipient_key_scope, Some(0));
     }
 }
 

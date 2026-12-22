@@ -310,6 +310,292 @@ when present) or the wallet balance from `getbalance` / `getwalletinfo`, not a s
 `listtransactions` entries (sends negative, receives positive) sum to well below its
 `gettransaction.amount`. For an ordinary send the two agree.
 
+## Full wallet activity: `z_listactivity`
+
+`listtransactions`, `listsinceblock`, `gettransaction.details` and `z_listtransactions` are
+**per-output** views: they skip outputs that are internal/change and therefore omit a
+wallet-involved transaction entirely when all its recorded outputs are internal, or when the
+wallet only recorded a spend. A common example is a legitimate transparent-to-shielded
+self-shielding transaction that spends wallet funds and creates shielded outputs controlled by
+the same wallet: the wallet inventory has the transaction and it may pay a nonzero fee, while
+`gettransaction.amount` can be zero and legacy history can produce no entries. That is not a
+claim that every omitted transaction is self-shielding; it is a property of the per-output
+renderers.
+
+`z_listactivity` is an additive, read-only zecd extension that starts from the same
+transaction inventory (`v_transactions`, also counted by `getwalletinfo.txcount`) and returns
+**one record per wallet-involved transaction**, with every recorded output nested under it. It
+never modifies the legacy RPCs and requires no database migration.
+
+### Call and options
+
+```
+z_listactivity ( count=10 from=0 includeWatchonly=false start_height=null end_height=null minconf=null )
+```
+
+- `count` / `from` (transaction-level offset): transaction-level paging, matching the history
+  RPCs' argument strictness (negative `-8`, non-integer `-3`). `from` skips that many
+  transactions from the newest end; the returned page is ordered oldest-to-newest. `count`
+  counts transactions, not outputs, so a multi-output transaction cannot inflate or skip a
+  page. `count=0` returns `[]`.
+- `includeWatchonly`: accepted and type-checked for compatibility, then ignored. zecd's
+  watch-only wallets are wallet-level (UFVK) wallets, not per-address watch-only entries; every
+  transaction recorded by the selected wallet is included either way.
+- `start_height` / `end_height`: inclusive lower and exclusive upper mined-height bounds.
+  Unmined transactions are included only when `end_height` is omitted or null. An inverted range
+  is `-8`; a non-integer height is `-3`; a negative/out-of-range height is `-8`.
+- `minconf`: optional non-negative confirmation floor applied to the confirmation count this
+  method reports (mined heights anchored to the wallet's fully-scanned height; pending is `0`;
+  expired is `-1`). Omitted/null includes every status including expired; `minconf=0` includes
+  pending and mined transactions but excludes expired; `minconf=1` and above require mined
+  confirmations. Negative values are `-8`; non-integers are `-3`.
+
+There is no account argument: the selected `/wallet/<name>` route (or default wallet) chooses
+the account, and outputs are attributed to that account only. A database where an unscoped read
+would span multiple accounts is refused with a wallet error (`-4`) rather than merging accounts
+or attributing activity ambiguously.
+
+If `[rpc] allowed_methods` is non-empty, add `"z_listactivity"` to that safelist or the method
+is not reachable (the default empty safelist exposes it like the other RPCs). `zecd config
+check` validates the method name against the registered surface.
+
+Ordering is a total order: mined height (or a non-zero expiry height for unmined
+transactions), then txid, with each transaction's outputs ordered by `(pool, output index)`.
+Reorged-away transactions revert to unconfirmed (`status: "waiting"`, `confirmations: 0`, no
+block fields) until re-mined, matching the other history RPCs.
+
+### Response schema
+
+All new monetary fields are exact base-10 integers in zatoshis. No floating-point amount is
+used, and memos are never returned by this method.
+
+| Field | Meaning |
+|---|---|
+| `txid` | Transaction id (display hex). One record per transaction. |
+| `status` | `"mined"`, `"waiting"`, or `"expired"`. |
+| `confirmations` | Confirmations anchored to the fully-scanned height; `0` pending; `-1` expired. |
+| `blockhash`, `blockheight`, `blockindex`, `blocktime` | Present for mined transactions when known. |
+| `expiryheight` | Present when the recorded expiry is non-zero. |
+| `trusted` | Present for unmined transactions; the wallet-authored/trust heuristic used by legacy history. |
+| `walletconflicts`, `time`, `timereceived` | Same conventions as legacy history (zecd tracks no conflict set). |
+| `accountBalanceDeltaZat` | Signed exact net effect on the selected account, including the fee (negative for a spend, positive for a receipt, `-fee` for a pure self-transfer). |
+| `totalSpentZat` | Recorded value of the account's outputs spent in the transaction (non-negative; may be partial if discovery is incomplete). |
+| `totalReceivedZat` | Recorded value of the account's outputs received, including internal/change (non-negative; may be partial). |
+| `feePaidZat` | Positive whole-transaction fee recorded by the wallet; omitted when unknown. It is not allocated between accounts and is not by itself proof this account funded it; the wallet view can record the public fee on a receive too. |
+| `hasChange` | Wallet view flag: at least one received output was marked change. |
+| `isShielding` | Wallet-view metadata from `v_transactions`: true when recorded spends are transparent, recorded receipts are shielded, at least one spend and receipt exist, and no non-change sent note is counted. False is not proof that the transaction did not enter a shielded pool. |
+| `visibleOutputCount` | Number of nested outputs where `visibleInHistory` is true. `0` means legacy per-output history omits the transaction entirely. Counts outputs, not legacy send/receive entry pairs. |
+| `outputs` | Every recorded output, including internal/change outputs; always an array (possibly empty). |
+| `outputs[].pool` | `"transparent"`, `"sapling"`, `"orchard"`, `"ironwood"`, or `"unknown"`. |
+| `outputs[].outindex` | Output index within that pool's bundle. |
+| `outputs[].valueZat` | Exact positive output value in zatoshis. |
+| `outputs[].address` | Recorded/single-receiver address when the wallet has one; omitted otherwise. |
+| `outputs[].fromWallet` / `outputs[].toWallet` | Whether this scoped account sent and/or received this output (both are true for a self-send). |
+| `outputs[].isChange` | Raw wallet change flag (`v_tx_outputs.is_change`). |
+| `outputs[].recipientKeyScope` | Raw recipient key-scope code: `0` external, `1` internal, `2` ephemeral, `-1` foreign; absent/null when no linked receive address. |
+| `outputs[].isInternal` | Same change/internal visibility rule legacy history filters on (key scope internal/imported/ephemeral, or the `is_change` fallback when no scope is recorded). |
+| `outputs[].visibleInHistory` | Whether legacy per-output history would emit an entry for this output. |
+
+`accountBalanceDeltaZat` already includes the whole-transaction fee: never subtract `feePaidZat`
+from it a second time. Treat `feePaidZat` as the wallet-recorded whole-transaction fee, not as an
+allocation between accounts. Do not use `totalSpentZat` or `totalReceivedZat` in a balance
+identity without first establishing their semantics for the records being reconciled; discovery
+can leave them partial.
+
+`isShielding` is a wallet-view metadata flag copied from `v_transactions`; it is not a generic
+label for every transaction entering a shielded pool and is not an intent inference. In the
+wallet view it is true only when the recorded wallet-spent notes are transparent, all recorded
+wallet-received notes are shielded, there is at least one recorded spend and received note, and
+the view counts no non-change sent note (a sent note not linked to a change-marked received
+output). It can therefore be true for internal-only activity with `visibleOutputCount: 0`, and
+it can be false for explicit payment shapes such as the tested `z_sendmany`, `z_shieldcoinbase`,
+and `z_mergetoaddress` flows that record a non-change sent payment into a shielded pool. Thus
+`isShielding: false` is not proof that a transaction was not shielded, and `isShielding: true`
+is the view's recorded classification, not a separate protocol label. Amounts, fees, empty
+outputs, internal change, output counts, and omission from legacy history are not classification
+evidence by themselves. Likewise, `visibleOutputCount: 0` and an empty `outputs` array are
+legitimate activity and must not cause a transaction to be dropped from the inventory.
+
+Completeness is **relative to the selected wallet database's recorded activity**. The method
+does not prove recovery of all external wallet history, that the birth height is early enough,
+that transparent address/gap coverage is complete, or that the viewing key covers every activity
+the wallet ever had on chain. Do not add an exporter-side `complete_for_wallet` claim from this
+response alone.
+
+### Examples
+
+An ordinary external receipt:
+
+```json
+[
+  {
+    "txid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "status": "mined",
+    "confirmations": 41,
+    "blockhash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "blockheight": 60,
+    "blockindex": 1,
+    "blocktime": 1700000000,
+    "walletconflicts": [],
+    "time": 1700000000,
+    "timereceived": 1700000000,
+    "accountBalanceDeltaZat": 150000000,
+    "totalSpentZat": 0,
+    "totalReceivedZat": 150000000,
+    "hasChange": false,
+    "isShielding": false,
+    "visibleOutputCount": 1,
+    "outputs": [
+      {
+        "pool": "transparent",
+        "outindex": 0,
+        "valueZat": 150000000,
+        "address": "tmExampleReceiver",
+        "fromWallet": false,
+        "toWallet": true,
+        "isChange": false,
+        "recipientKeyScope": 0,
+        "isInternal": false,
+        "visibleInHistory": true
+      }
+    ]
+  }
+]
+```
+
+A transparent-to-shielded self-shielding transaction with no legacy visible entries. The
+wallet spent 100010000 zatoshis of transparent value, received 100000000 zatoshis as internal
+change, and paid a 10000-zatoshi fee; `accountBalanceDeltaZat` is `-10000` (legacy
+`gettransaction.amount` adds the fee back and reports zero), `visibleOutputCount` is `0`, and
+the transaction is nevertheless present. Here the wallet view's `isShielding` metadata is true;
+that flag is not inferred from this shape:
+
+```json
+[
+  {
+    "txid": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "status": "mined",
+    "confirmations": 12,
+    "blockhash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "blockheight": 100,
+    "blockindex": 0,
+    "blocktime": 1700000000,
+    "expiryheight": 150,
+    "walletconflicts": [],
+    "time": 1700000000,
+    "timereceived": 1700000000,
+    "accountBalanceDeltaZat": -10000,
+    "totalSpentZat": 100010000,
+    "totalReceivedZat": 100000000,
+    "feePaidZat": 10000,
+    "hasChange": true,
+    "isShielding": true,
+    "visibleOutputCount": 0,
+    "outputs": [
+      {
+        "pool": "orchard",
+        "outindex": 0,
+        "valueZat": 100000000,
+        "address": "u1ExampleInternal",
+        "fromWallet": true,
+        "toWallet": true,
+        "isChange": true,
+        "recipientKeyScope": 1,
+        "isInternal": true,
+        "visibleInHistory": false
+      }
+    ]
+  }
+]
+```
+
+An explicit transparent-to-shielded payment, such as the tested `z_sendmany`,
+`z_shieldcoinbase`, or `z_mergetoaddress` shapes, can enter a shielded pool and still report
+`isShielding: false`; `visibleOutputCount` is `1` for its visible payment output. This is wallet
+view metadata, not a statement that the transaction avoided shielded pools:
+
+```json
+[
+  {
+    "txid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "status": "mined",
+    "confirmations": 8,
+    "blockhash": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    "blockheight": 110,
+    "blockindex": 1,
+    "blocktime": 1700000100,
+    "expiryheight": 150,
+    "walletconflicts": [],
+    "time": 1700000100,
+    "timereceived": 1700000100,
+    "accountBalanceDeltaZat": -10000,
+    "totalSpentZat": 150010000,
+    "totalReceivedZat": 150000000,
+    "feePaidZat": 10000,
+    "hasChange": false,
+    "isShielding": false,
+    "visibleOutputCount": 1,
+    "outputs": [
+      {
+        "pool": "orchard",
+        "outindex": 0,
+        "valueZat": 150000000,
+        "fromWallet": true,
+        "toWallet": true,
+        "isChange": false,
+        "recipientKeyScope": 0,
+        "isInternal": false,
+        "visibleInHistory": true
+      }
+    ]
+  }
+]
+```
+
+Pending and expired activity: both stay in the default response. A pending transaction has
+`status: "waiting"`, `confirmations: 0`, `trusted` (true/false per the legacy heuristic), and no
+block fields. An expired unmined transaction has `status: "expired"`, `confirmations: -1`,
+`trusted: false`, and no block fields.
+
+Pagination and filtering (newest-first cursor, oldest-first page):
+
+```
+z_listactivity 50 0 false 1000 2000 1
+z_listactivity 50 50 false 1000 2000 1
+```
+
+The first call skips the newest 0 transactions and returns the newest 50 transactions mined in
+`[1000, 2000)` with at least 1 confirmation, oldest-to-newest; the second returns the next
+older 50. An empty wallet, an empty page, or a range with no matching transactions returns
+`[]`. Future-only height ranges and `count=0` also return `[]`. Malformed parameters return
+`-8` / `-3`, like the other history RPCs.
+
+### Conformance validation
+
+`scripts/conformance.py` has a full wire-format suite and an isolated target acceptance
+mode. The full suite is for synthetic funded test wallets only: it may create addresses,
+start send operations, and exercise encrypted-wallet/passphrase state flows. Do not point
+it at a production or real wallet. Passing `--target-file` alone still runs that full suite
+and is not a read-only acceptance path.
+
+The isolated read-only wallet-specific path is:
+
+```sh
+python3 scripts/conformance.py --target-only --target-file /path/to/target.json
+```
+
+`--target-only` requires `--target-file` and rejects `--passphrase`. It runs only
+`z_listactivity` / `z_listtransactions` target reconciliation plus read-only chain, wallet,
+and balance snapshot checks, then returns. Its RPC allowlist is exactly `getwalletinfo`,
+`getblockchaininfo`, `getblockcount`, `getbestblockhash`, `getbalances`, `z_listactivity`,
+and `z_listtransactions`; it never creates addresses, sends, changes wallet state, or runs
+address, encryption, or other conformance sections. It validates the selected wallet and
+stable chain/txcount/balance snapshot and does not retry if any of those change. Exit status
+is 0 when all target-only checks pass, 1 for a failed/review-required target check (with no
+unrelated sections run), and 2 for usage or fixture errors. Logs contain only counts,
+field names, and scalar metadata, never addresses, memos, credentials, or whole activity
+records.
+
 ## Reorgs
 
 zecd follows chain reorgs automatically: the scanner detects the fork via a block-hash

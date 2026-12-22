@@ -5,6 +5,18 @@ All notable changes to zecd are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com), and this
 project adheres to [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Added
+- **`z_listactivity`**, a read-only RPC for full transaction-level wallet activity. It returns
+  one record per wallet-involved transaction from the existing wallet inventory, with every
+  recorded output nested (including internal/change outputs), so transactions omitted by the
+  per-output history RPCs remain visible. Monetary fields are exact zatoshi integers
+  (`accountBalanceDeltaZat`, `totalSpentZat`, `totalReceivedZat`, `feePaidZat`); outputs carry
+  factual pool, wallet-side, change, recipient-key-scope and legacy-visibility metadata, and
+  memos are never returned. Existing RPCs, configuration and wallet database schema are
+  unchanged. See `docs/OPERATIONS.md` ("Full wallet activity: `z_listactivity`").
+
 ## [0.11.0-rc1] - 2026-12-15
 
 NU8 support, on the Zakura Common 7.0 crates. No configuration key, RPC or response shape
