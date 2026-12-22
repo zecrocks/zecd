@@ -202,6 +202,7 @@ password = "change-me"
 #   "getunconfirmedbalance",
 #   "getwalletinfo",
 #   "listtransactions",
+#   "z_listactivity",          # full transaction-level wallet activity (zecd extension)
 #   "listsinceblock",
 #   "gettransaction",
 #   "listunspent",

@@ -1013,6 +1013,109 @@ def main() -> int:
     except JSONRPCException as e:
         ck("z_listtransactions non-integer start_height -> -3", e.code == -3, e.code)
 
+    # z_listactivity is zecd's transaction-level full-activity extension. It must reconcile
+    # against the wallet inventory (one record per transaction) and never expose memos.
+    print("== z_listactivity (extension) ==")
+    act, txcount = read_together(
+        lambda: rpc.call("z_listactivity", 100000),
+        lambda: rpc.call("getwalletinfo").get("txcount"),
+        key=len,
+    )
+    ck("z_listactivity is list", isinstance(act, list))
+    act_ids = [a.get("txid") for a in act if isinstance(a, dict)]
+    ck("z_listactivity txids are unique", len(act_ids) == len(set(act_ids)),
+       (len(act_ids), len(set(act_ids))))
+    ck("z_listactivity covers wallet txcount",
+       isinstance(txcount, int) and len(act) == txcount, (len(act), txcount))
+    for a in act:
+        for f in ("txid", "status", "confirmations", "time", "timereceived",
+                  "walletconflicts", "accountBalanceDeltaZat", "totalSpentZat",
+                  "totalReceivedZat", "hasChange", "isShielding",
+                  "visibleOutputCount", "outputs"):
+            ck(f"z_listactivity entry has {f}", f in a, a.get("txid"))
+        ck("z_listactivity status valid",
+           a.get("status") in ("mined", "waiting", "expired"), a.get("status"))
+        ck("z_listactivity integer amounts",
+           all(isinstance(a.get(f), int) and not isinstance(a.get(f), bool)
+               for f in ("accountBalanceDeltaZat", "totalSpentZat",
+                         "totalReceivedZat", "visibleOutputCount")))
+        ck("z_listactivity delta arithmetic",
+           a["accountBalanceDeltaZat"] == a["totalReceivedZat"] - a["totalSpentZat"], a)
+        if "feePaidZat" in a:
+            ck("z_listactivity feePaidZat int",
+               isinstance(a["feePaidZat"], int) and a["feePaidZat"] >= 0, a)
+        if a.get("status") == "expired":
+            ck("z_listactivity expired confirmation -1",
+               a.get("confirmations") == -1, a)
+        elif a.get("status") == "waiting":
+            ck("z_listactivity waiting confirmation 0",
+               a.get("confirmations") == 0, a)
+        ck("z_listactivity outputs is list", isinstance(a.get("outputs"), list), a)
+        for o in a.get("outputs", []):
+            for f in ("pool", "outindex", "valueZat", "fromWallet", "toWallet",
+                      "isChange", "recipientKeyScope", "isInternal",
+                      "visibleInHistory"):
+                ck(f"z_listactivity output has {f}", f in o, o)
+            ck("z_listactivity output pool valid",
+               o.get("pool") in ("transparent", "sapling", "orchard", "ironwood"),
+               o.get("pool"))
+            ck("z_listactivity output valueZat nonnegative int",
+               isinstance(o.get("valueZat"), int) and o["valueZat"] >= 0, o)
+            ck("z_listactivity output key scope valid",
+               o.get("recipientKeyScope") in (None, -1, 0, 1, 2), o)
+        ck("z_listactivity visibleOutputCount matches outputs",
+           a.get("visibleOutputCount") ==
+           sum(1 for o in a.get("outputs", []) if o.get("visibleInHistory")), a)
+        ck("z_listactivity omits memos",
+           "memo" not in a and "memoStr" not in a and
+           all("memo" not in o and "memoStr" not in o for o in a.get("outputs", [])), a)
+
+    # Legacy per-output history remains a subset of the transaction inventory, and a
+    # transaction with no visible outputs must not appear in legacy history.
+    legacy_act = rpc.call("z_listtransactions", max(int(txcount or 0) * 16 + 100, 1000))
+    legacy_ids = {e.get("txid") for e in legacy_act if isinstance(e, dict)}
+    ck("z_listactivity covers every legacy txid", legacy_ids <= set(act_ids),
+       legacy_ids - set(act_ids))
+    invisible_ids = {a["txid"] for a in act if a.get("visibleOutputCount") == 0}
+    ck("legacy history omits zero-visible-output transactions",
+       not (invisible_ids & legacy_ids), invisible_ids & legacy_ids)
+
+    # Pagination is transaction-level and deterministic; from skips newest, pages are oldest
+    # first, so reversing page order reconstructs the unpaged oldest-first walk.
+    pages = []
+    page_size = 3
+    from_i = 0
+    while True:
+        chunk = rpc.call("z_listactivity", page_size, from_i)
+        if not chunk:
+            break
+        ck("z_listactivity page respects count", len(chunk) <= page_size, len(chunk))
+        pages.append(chunk)
+        from_i += page_size
+        if from_i > 1000000:
+            ck("z_listactivity pagination terminates", False)
+            break
+    paged = [a for chunk in reversed(pages) for a in chunk]
+    ck("z_listactivity pagination reconstructs unpaged activity",
+       [a.get("txid") for a in paged] == act_ids,
+       ([a.get("txid") for a in paged][:5], act_ids[:5]))
+    ck("z_listactivity count=0 is empty", rpc.call("z_listactivity", 0) == [])
+    tip = rpc.call("getblockcount")
+    future = rpc.call("z_listactivity", 100, 0, False, tip + 1_000_000, tip + 1_000_001)
+    ck("z_listactivity future-only range is empty", future == [], future)
+    for args, want in [
+        ((-1,), -8),
+        ((10, 0, False, 50, 10), -8),
+        ((10, 0, False, -1), -8),
+        ((10, 0, False, None, None, -1), -8),
+        ((10, 0, False, "soon"), -3),
+    ]:
+        try:
+            rpc.call("z_listactivity", *args)
+            ck(f"z_listactivity {args} raises", False)
+        except JSONRPCException as e:
+            ck(f"z_listactivity {args} -> {want}", e.code == want, e.code)
+
     print("== listsinceblock (restart-safe poller) ==")
     lsb = rpc.call("listsinceblock")
     ck("has transactions list", isinstance(lsb.get("transactions"), list))
