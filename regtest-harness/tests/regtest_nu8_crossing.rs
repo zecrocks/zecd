@@ -413,4 +413,53 @@ async fn regtest_pre_nu8_funds_spend_after_nu8() {
         mempool_before, mempool_after,
         "the refused send must broadcast nothing"
     );
+
+    // A merge of a wallet holding both Sapling and Orchard-side notes. One post-NU8 transaction
+    // spends only one side, so it takes two rounds: Sapling first, reporting the rest as
+    // remaining, then everything on the Orchard side including the first round's output.
+    receiver
+        .wait_until_synced_to_node(&zebrad, TIMEOUT)
+        .await
+        .expect("receiver at tip before merging");
+    let shielded = |held: Vec<(String, u64)>| -> Vec<String> {
+        let pools = held.into_iter().map(|(pool, _)| pool);
+        pools.filter(|pool| pool != "transparent").collect()
+    };
+    let before = shielded(received(&receiver).await);
+    let sapling = before.iter().filter(|pool| *pool == "sapling").count() as u64;
+    let orchard_side = before.len() as u64 - sapling;
+    assert!(
+        sapling > 0 && orchard_side > 0,
+        "the receiver holds both sides: {before:?}"
+    );
+    for (round, merging, remaining) in [(1, sapling, orchard_side), (2, orchard_side + 1, 0)] {
+        let plan = receiver
+            .call(
+                "z_mergetoaddress",
+                json!([
+                    ["ANY_SAPLING", "ANY_ORCHARD"],
+                    receiver_orchard,
+                    null,
+                    null,
+                    null,
+                    null,
+                    "AllowRevealedAmounts"
+                ]),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("merge round {round}: {e}"));
+        assert_eq!(plan["mergingNotes"], merging, "round {round}: {plan}");
+        assert_eq!(plan["remainingNotes"], remaining, "round {round}: {plan}");
+        let status = wait_op(&receiver, plan["opid"].as_str().expect("opid")).await;
+        assert_eq!(status["status"], "success", "round {round}: {status}");
+        let txid = status["result"]["txid"].as_str().expect("merge txid");
+        mine_until_mined(&zebrad, txid).await;
+        zebrad.generate_blocks(12).await.expect("confirm the merge");
+        receiver
+            .wait_until_synced_to_node(&zebrad, TIMEOUT)
+            .await
+            .expect("receiver at tip after merging");
+    }
+    let after = shielded(received(&receiver).await);
+    assert_eq!(after.len(), 1, "one note is left: {after:?}");
 }

@@ -2193,6 +2193,32 @@ fn merge_transparent_fee(
     marginal * grace.max(n_in.max(out_bytes.div_ceil(p2pkh_out_size))) as u64
 }
 
+/// The notes one post-NU8 transaction can spend together: Sapling's, or Orchard's and Ironwood's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Sapling,
+    OrchardFamily,
+}
+
+/// The order a post-NU8 `z_mergetoaddress` round tries the two [`Side`]s in, for a source
+/// holding notes on both. A later side is tried only when the earlier one cannot pay its fee.
+///
+/// Sapling goes first so that repeated calls finish: its merged value lands on the Orchard side
+/// and the next round takes everything. The other way round, a merge into the wallet's own
+/// address would find its previous output on the Orchard side each time and never reach Sapling.
+///
+/// A side that can never fund the destination is left out: only Sapling notes can pay a
+/// Sapling-only address, and under `FullPrivacy` Sapling notes can pay nothing else.
+fn nu8_merge_order(pays_sapling: bool, full_privacy: bool) -> &'static [Side] {
+    if pays_sapling {
+        &[Side::Sapling]
+    } else if full_privacy {
+        &[Side::OrchardFamily]
+    } else {
+        &[Side::Sapling, Side::OrchardFamily]
+    }
+}
+
 /// Resolve the output pool a shielded `z_mergetoaddress` destination pays into, mirroring
 /// librustzcash's `resolve_shielded_destination`: an Orchard receiver takes delivery precedence
 /// and lands in the Ironwood pool once NU6.3 is active (an Orchard receiver holds Ironwood
@@ -7013,7 +7039,8 @@ impl WalletActor {
     /// per round under a count limit. Shielded selection is additionally restricted to **one
     /// pool family per call** when a limit binds (Sapling, or Orchard+Ironwood together) so the
     /// hand-computed fee stays a faithful specialization of librustzcash's `propose_send_max`;
-    /// repeated calls drain the other family. When no limit binds, the whole proposal is
+    /// repeated calls drain the other family. From NU8 that holds with or without a limit (see
+    /// [`nu8_merge_order`]). When no limit binds, the whole proposal is
     /// delegated to librustzcash's `propose_send_max_transfer` and none of zecd's fee math runs.
     async fn do_propose_merge_to_address(
         &mut self,
@@ -7322,6 +7349,57 @@ impl WalletActor {
                     return Err(RpcError::insufficient_funds(
                         "Could not find any funds to merge.",
                     ));
+                }
+
+                // From NU8 one transaction cannot spend Sapling notes together with Orchard or
+                // Ironwood ones, so a source holding both takes a round per side. Each round is
+                // this same function on one side's pools: the counts it reports are then the
+                // notes it really spends, which the wallet layer's own choice between the sides
+                // does not expose.
+                if sapling_n > 0
+                    && orchard_family_n > 0
+                    && net.is_nu_active(NetworkUpgrade::Nu8, BlockHeight::from(target_height))
+                {
+                    let pays_sapling = crate::address::has_shielded_receiver(&dest_addr)
+                        && !crate::address::has_orchard_receiver(&dest_addr);
+                    let order = nu8_merge_order(pays_sapling, privacy == SendPrivacy::FullPrivacy);
+                    let orchard_family_value: u64 = notes
+                        .orchard()
+                        .iter()
+                        .chain(notes.ironwood())
+                        .map(|n| n.note().value().inner())
+                        .sum();
+                    let mut result = Err(RpcError::insufficient_funds(
+                        "Could not find any funds to merge.",
+                    ));
+                    for (i, side) in order.iter().enumerate() {
+                        let side_pools = pools
+                            .iter()
+                            .copied()
+                            .filter(|p| (*p == ShieldedPool::Sapling) == (*side == Side::Sapling))
+                            .collect();
+                        result = Box::pin(self.do_propose_merge_to_address(
+                            MergeSource::Shielded(side_pools),
+                            to_address.clone(),
+                            memo.clone(),
+                            transparent_limit,
+                            shielded_limit,
+                            privacy,
+                        ))
+                        .await;
+                        match &mut result {
+                            // This side cannot pay its own fee: leave it out and try the next.
+                            Err(e) if e.code == codes::RPC_WALLET_INSUFFICIENT_FUNDS => {}
+                            // The side still to come is what a follow-up call picks up.
+                            Ok(plan) if i + 1 < order.len() => {
+                                plan.remaining_notes += orchard_family_n as u64;
+                                plan.remaining_shielded_value += orchard_family_value;
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                    return result;
                 }
 
                 let limit = shielded_limit.unwrap_or(usize::MAX);
@@ -9549,6 +9627,20 @@ mod tests {
     /// The t→t merge fee is the transaction `Builder`'s own ZIP-317 arithmetic for n P2PKH
     /// inputs and exactly one output, no change - a mismatch makes the builder reject the
     /// transaction at execute, so this math is load-bearing, not advisory.
+    /// After NU8 a merge takes Sapling notes before Orchard ones, and never offers a side that
+    /// cannot fund the destination.
+    #[test]
+    fn a_post_nu8_merge_takes_sapling_first_and_skips_a_side_that_cannot_pay() {
+        use super::{nu8_merge_order, Side};
+        assert_eq!(
+            nu8_merge_order(false, false),
+            [Side::Sapling, Side::OrchardFamily]
+        );
+        assert_eq!(nu8_merge_order(true, false), [Side::Sapling]);
+        assert_eq!(nu8_merge_order(true, true), [Side::Sapling]);
+        assert_eq!(nu8_merge_order(false, true), [Side::OrchardFamily]);
+    }
+
     #[test]
     fn merge_transparent_fee_matches_builder_arithmetic() {
         use super::merge_transparent_fee;
