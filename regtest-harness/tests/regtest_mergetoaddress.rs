@@ -141,7 +141,8 @@ async fn merge_stack(zebrad_bin: &std::path::Path) -> (Zebrad, Funder, Zecd, Opt
     // `shielded_limit`, and zcashd's 200-note default builds a ~634 KB transaction - larger
     // than any node relays, which is exactly what `[spend] max_tx_bytes` refuses by default.
     // Disabling it here keeps the assertion on the limit under test; the node's own relay
-    // policy is raised to match on the zakura leg (see `mempool_policy_section`).
+    // policy is raised to match on the zakura leg (see `mempool_policy_section`). Zebra's is
+    // fixed at 320 KB, so the 200-note merge itself runs on zakura only.
     cfg.max_tx_bytes = Some(0);
     let zecd_lwd = attach_backend(&mut cfg, zebrad.rpc_port)
         .await
@@ -724,12 +725,11 @@ async fn regtest_mergetoaddress_consolidates_a_fragmented_wallet() {
 /// tier's envelope, so it runs on the extended tier (`ZECD_REGTEST_EXTENDED=1`: weekly
 /// schedule + workflow dispatch), like the other heavy e2es.
 ///
-/// The 200-input merge serializes to ~634 KB, which a stock zakura node will not relay (its
-/// `[mempool] max_transaction_bytes` defaults to 250 KB - a node-local policy zebra does not
-/// have). The harness raises that ceiling to the consensus block limit on the zakura leg, and
-/// `merge_stack` disables zecd's own, so what the 200 asserts stays the *selection* limit; see
-/// `mempool_policy_section` in the harness for why that hides nothing a default zecd
-/// deployment would meet.
+/// The 200-input merge serializes to ~634 KB, which no stock node relays. The harness raises
+/// zakura's ceiling (`[mempool] max_transaction_bytes`, 250 KB by default) to the consensus block
+/// limit and `merge_stack` disables zecd's own, so what the 200 asserts on that leg stays the
+/// *selection* limit. Zebra's 320 KB (from 8.0.0) cannot be raised, so its leg consolidates under
+/// zecd's shipped `max_tx_bytes` instead: several rounds, each of which zebra must relay.
 #[tokio::test]
 async fn regtest_mergetoaddress_default_shielded_limit() {
     if !extended_enabled() {
@@ -814,6 +814,40 @@ async fn regtest_mergetoaddress_default_shielded_limit() {
         "a truncated merge consolidated its selection and left the rest"
     );
     phase(&format!("size-capped merge done ({capped} notes)"));
+
+    if RegtestNode::from_env() == RegtestNode::Zebra {
+        zecd.edit_config(|toml| toml.replace("max_tx_bytes = 20000", "max_tx_bytes = 250000"))
+            .expect("set the shipped size ceiling");
+        zecd.reload_config().expect("SIGHUP the daemon again");
+        let mut left = remaining;
+        let mut rounds = 0;
+        while left > 1 {
+            let resp = zecd
+                .call("z_mergetoaddress", json!([["ANY_ORCHARD"], own_ua]))
+                .await
+                .expect("merge under the shipped ceiling");
+            let merging = resp["mergingNotes"].as_u64().expect("mergingNotes");
+            assert!(
+                merging == left || (50..200).contains(&merging),
+                "the size ceiling binds before shielded_limit until the last round: {resp}"
+            );
+            assert_eq!(
+                resp["remainingNotes"].as_u64(),
+                Some(left - merging),
+                "{resp}"
+            );
+            let opid = resp["opid"].as_str().expect("opid").to_string();
+            await_op(&zecd, &opid, "merge under the shipped ceiling").await;
+            confirm_untrusted(&zebrad, &zecd).await;
+            left = left - merging + 1;
+            rounds += 1;
+            phase(&format!("round {rounds}: merged {merging}, {left} left"));
+        }
+        assert!(rounds > 1, "one round cannot hold {remaining} notes");
+        let (_, z_end) = unspent_counts(&zecd).await;
+        assert_eq!(z_end, 1, "225 notes converged to one");
+        return;
+    }
 
     zecd.edit_config(|toml| toml.replace("max_tx_bytes = 20000", "max_tx_bytes = 0"))
         .expect("restore the size ceiling");

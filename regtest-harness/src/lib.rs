@@ -711,9 +711,10 @@ enable_cookie_auth = false
 /// zebra).
 ///
 /// zakura caps an individual mempool transaction at 250 000 bytes by default
-/// (`[mempool] max_transaction_bytes`) - a relay policy of its own, with no consensus force and
-/// no counterpart in zebra, which has no such key at all. A 200-input Orchard merge, which is
-/// exactly what `regtest_mergetoaddress_default_shielded_limit` builds to pin zcashd's default
+/// (`[mempool] max_transaction_bytes`) - a relay policy of its own, with no consensus force.
+/// Zebra's counterpart, from 8.0.0, is a fixed 320 000 bytes with no key to raise it, so a test
+/// that needs a larger transaction relayed runs it on zakura only. A 200-input Orchard merge,
+/// which is exactly what `regtest_mergetoaddress_default_shielded_limit` builds to pin zcashd's default
 /// `shielded_limit`, serializes to ~634 KB, so on the zakura leg the node refused a transaction
 /// zecd had built correctly and the test read it as a wallet failure (every extended run since
 /// the zakura leg was promoted to the full test list).

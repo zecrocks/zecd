@@ -197,7 +197,12 @@ async fn regtest_stress_many_notes() {
     // serializes in full and zecd rejects with -3 "Invalid amount" - the failure this replaced,
     // and one that depends on the balance the build loop happens to land on. Integer zatoshis
     // through `zec_str` can only ever render 8 places.
-    let sweep_zats = balance * 7 / 10;
+    // Zebra relays at most 320 000 bytes, about 95 notes; stay under it there. Zakura's own limit
+    // is raised by the harness.
+    let sweep_zats = match RegtestNode::from_env() {
+        RegtestNode::Zebra => (balance * 7 / 10).min(balance * 80 / notes as u64),
+        RegtestNode::Zakura => balance * 7 / 10,
+    };
     assert!(
         sweep_zats > 0,
         "wallet has no balance to sweep: {balance} zatoshis"

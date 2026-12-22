@@ -528,9 +528,10 @@ orchard_action_limit = 50
 # Largest transaction, in bytes, that a send may build (0 disables the ceiling). This is a
 # *relay* bound, not a consensus one, and it is the binding one: consensus only asks that a
 # transaction fit in a 2 MB block, while a node refuses to forward a much smaller one - zakura's
-# default mempool policy is exactly the 250000 below. Past it a transaction is not rejected so
-# much as never mined, after the wallet has paid for its proof, so the ceiling is applied when
-# the transaction is planned rather than when it is broadcast.
+# default mempool policy is exactly the 250000 below, and zebra 8 stops at a fixed 320000. Past
+# it a transaction is not rejected so much as never mined, after the wallet has paid for its
+# proof, so the ceiling is applied when the transaction is planned rather than when it is
+# broadcast.
 #
 # It bounds bytes where orchard_action_limit bounds actions, and neither implies the other: an
 # Orchard-family action costs about 3.2 KB, so the 50-action cap above sits comfortably inside

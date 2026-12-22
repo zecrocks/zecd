@@ -1253,9 +1253,8 @@ pub const DEFAULT_ORCHARD_ACTION_LIMIT: usize = 50;
 /// It is a *policy* number rather than a consensus one, so it can move; but it cannot be
 /// treated as a local setting. Relay is hop by hop, so what bounds a transaction in practice is
 /// the default every unconfigured peer applies, not whatever the operator's own node is set to.
-/// Zebra and zcashd have no equivalent per-transaction cap - zcashd dropped its standard-size
-/// limit for shielded transactions - so on a network of those this ceiling costs a wallet only
-/// the consolidation rounds it would have taken anyway.
+/// Zebra has a cap of its own from 8.0.0: 320 000 bytes (ZIP 273), fixed rather than
+/// configurable, and above this one. So the default relays through either node.
 pub const DEFAULT_MAX_TX_BYTES: usize = 250_000;
 
 /// Default change-splitting target, matching zcash-devtool's send defaults.
