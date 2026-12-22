@@ -1303,7 +1303,7 @@ def main() -> int:
 
     # Pagination is transaction-level and deterministic; from skips newest, pages are oldest
     # first, so reversing page order reconstructs the unpaged oldest-first walk. Check more than
-    # one page size, including the count=2 shape used by the fiat acceptance run.
+    # one page size, including the count=2 shape used for deterministic pagination checks.
     for page_size in (2, 3):
         pages = []
         from_i = 0
@@ -1326,7 +1326,7 @@ def main() -> int:
     tip = rpc.call("getblockcount")
     future = rpc.call("z_listactivity", 100, 0, False, tip + 1_000_000, tip + 1_000_001)
     ck("z_listactivity future-only range is empty", future == [], len(future))
-    for args, want in [
+    for bad_args, want in [
         ((-1,), -8),
         ((10, 0, False, 50, 10), -8),
         ((10, 0, False, -1), -8),
@@ -1336,10 +1336,10 @@ def main() -> int:
         ((10, 0, False, None, None, 1, 99), -1),
     ]:
         try:
-            rpc.call("z_listactivity", *args)
-            ck(f"z_listactivity {args} raises", False)
+            rpc.call("z_listactivity", *bad_args)
+            ck(f"z_listactivity {bad_args} raises", False)
         except JSONRPCException as e:
-            ck(f"z_listactivity {args} -> {want}", e.code == want, e.code)
+            ck(f"z_listactivity {bad_args} -> {want}", e.code == want, e.code)
 
     if target_fixture is not None:
         run_target_acceptance_checks(
