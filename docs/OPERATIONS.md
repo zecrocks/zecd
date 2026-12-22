@@ -355,6 +355,10 @@ the account, and outputs are attributed to that account only. A database where a
 would span multiple accounts is refused with a wallet error (`-4`) rather than merging accounts
 or attributing activity ambiguously.
 
+If `[rpc] allowed_methods` is non-empty, add `"z_listactivity"` to that safelist or the method
+is not reachable (the default empty safelist exposes it like the other RPCs). `zecd config
+check` validates the method name against the registered surface.
+
 Ordering is a total order: mined height (or a non-zero expiry height for unmined
 transactions), then txid, with each transaction's outputs ordered by `(pool, output index)`.
 Reorged-away transactions revert to unconfirmed (`status: "waiting"`, `confirmations: 0`, no
@@ -391,6 +395,18 @@ used, and memos are never returned by this method.
 | `outputs[].recipientKeyScope` | Raw recipient key-scope code: `0` external, `1` internal, `2` ephemeral, `-1` foreign; absent/null when no linked receive address. |
 | `outputs[].isInternal` | Same change/internal visibility rule legacy history filters on (key scope internal/imported/ephemeral, or the `is_change` fallback when no scope is recorded). |
 | `outputs[].visibleInHistory` | Whether legacy per-output history would emit an entry for this output. |
+
+`accountBalanceDeltaZat` already includes the whole-transaction fee: never subtract `feePaidZat`
+from it a second time. Treat `feePaidZat` as the wallet-recorded whole-transaction fee, not as an
+allocation between accounts. Do not use `totalSpentZat` or `totalReceivedZat` in a balance
+identity without first establishing their semantics for the records being reconciled; discovery
+can leave them partial.
+
+`isShielding` is wallet-view metadata, not an inference rule. Never classify a transaction as
+shielding from its amount, fee, output shape, `visibleOutputCount: 0`, or omission from legacy
+history; promote a shielding classification only when the node returns `isShielding: true`.
+Likewise, `visibleOutputCount: 0` and an empty `outputs` array are legitimate activity and must
+not cause a transaction to be dropped from the inventory.
 
 Completeness is **relative to the selected wallet database's recorded activity**. The method
 does not prove recovery of all external wallet history, that the birth height is early enough,
