@@ -116,7 +116,7 @@ broadcast; sending again builds against the new tip.
 | -6 | Insufficient spendable funds (see the enrichment above) |
 | -8 | `subtractfeefromamount`/`subtractfeefrom` or `fee_rate` engaged; privacy-policy rejection of a transparent-only recipient; a TEX recipient (since 0.8.2: paying one takes two transactions, which zecd does not build); `orchard_action_limit` or `max_tx_bytes` exceeded; past NU7, over ZIP 218's shielded budget (330 actions, spends and outputs, 300 Sapling) |
 | -10 | The wallet is more than `[spend] max_send_catchup_blocks` behind the tip (since 0.9.0) |
-| -4 | Watch-only wallet (`Error: Private keys are disabled for this wallet`); the chain moved between proposing and building (since 0.9.0); past NU8, a send with Sapling outputs that would have to spend non-Sapling funds (since 0.11.0-rc1); other wallet-level build failures |
+| -4 | Watch-only wallet (`Error: Private keys are disabled for this wallet`); the chain moved between proposing and building (since 0.9.0); past NU8, a send with Sapling outputs that would have to spend non-Sapling funds (since 0.11.0); other wallet-level build failures |
 | -13 | Passphrase-encrypted wallet is locked (`walletpassphrase` first) |
 | -18 | `/wallet/<name>` names no loaded wallet |
 | -26 | The Zebra node examined the transaction and rejected it |

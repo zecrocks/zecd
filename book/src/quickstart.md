@@ -56,7 +56,7 @@ Always use `--release`: a debug build takes more than 20 seconds to prove a sing
 send. The same applies to `cargo install`, which builds in release mode by default.
 
 **Release candidates are opt-in.** `cargo install zecd` resolves to the newest *stable* release,
-so a pre-release has to be asked for by name (`cargo install zecd --version 0.11.0-rc1`). The
+so a pre-release has to be asked for by name (`cargo install zecd --version X.Y.Z-rc1`). The
 same holds for a dependency: a `zecd = "0.11"` requirement will not pick up a `-rc`.
 
 ## Check the node is reachable
@@ -239,18 +239,16 @@ or ironwood-to-Orchard send is a turnstile crossing that reveals its amount on c
 
 ## NU8
 
-NU8 activates on **mainnet at block 3,685,000**, expected around **2026-12-17 03:20 to 03:35
-UTC** (the height is fixed; the time drifts with block production), and on **testnet at block
-4,726,000**. Its consensus branch id is `0x42e13092`. Support for it is in **0.11.0-rc1**
-(`cargo install zecd --version 0.11.0-rc1`, or the `v0.11.0-rc1` release assets and images).
+NU8 activated on **mainnet at block 3,685,000**, on 2026-12-17, and activates on **testnet at
+block 4,726,000**. Its consensus branch id is `0x42e13092`. Support for it arrived in
+**0.11.0**.
 
 From the activation block, transactions commit to the NU8 branch id. 0.10.0 and older keep
-committing to NU7's, which NU8 nodes reject, so every deployment needs 0.11.0-rc1 or later
-before that height, and a node that schedules NU8 at the same height: **zebra 8.0.0 or zakura
-1.10.0** or later. An older node (zebra 7.x, zebra 8.0.0-rc.1, which scheduled NU8 on testnet
-only, or zakura 1.9 and earlier) is flagged ahead of the height and refused from it, the same
-way as for NU7 below, and it falls off the chain at activation. NU8 keeps NU7's 25-second
-blocks and 120-block expiry.
+committing to NU7's, which NU8 nodes reject, so every mainnet deployment needs 0.11.0 or later
+to send, and a node that schedules NU8 at the same height: **zebra 8.0.0 or zakura 1.10.0** or
+later. An older node (zebra 7.x, zebra 8.0.0-rc.1, which scheduled NU8 on testnet only, or
+zakura 1.9 and earlier) fell off the chain at activation, and zecd refuses it, the same way as
+for NU7 below. NU8 keeps NU7's 25-second blocks and 120-block expiry.
 
 What changes for a wallet once NU8 is active:
 
@@ -258,13 +256,16 @@ What changes for a wallet once NU8 is active:
   address funded from Orchard or transparent notes fails with `-4` ("From NU8 activation, a
   transaction with Sapling outputs can spend only Sapling funds") instead of crossing pools.
   Pay a unified address with an Orchard receiver, or fund the send from Sapling notes.
+- **`z_mergetoaddress` merges Sapling and Orchard-side notes in separate rounds**, since one
+  transaction cannot spend both. See
+  [z_mergetoaddress](rpc/async-operations.md#z_mergetoaddress).
 - **Funds received before activation stay spendable**: shielded notes and transparent UTXOs
   from before the height spend normally after it.
 
 `getnetworkinfo.protocolversion` reports 170210 on mainnet and 170200 on testnet (ZIP 280), and
 `getblockchaininfo.upgrades` lists NU8. Viewing keys and addresses encode exactly as before.
 
-The 0.11.0-rc1 wallet database cannot be reopened by 0.10.x, so copy the wallet directory
+The 0.11.0 wallet database cannot be reopened by 0.10.x, so copy the wallet directory
 before upgrading if you might go back. See [Upgrades](guide/operations.md#upgrades).
 
 Regtest opts in with `ZECD_REGTEST_NU8_HEIGHT`, which must be above `ZECD_REGTEST_NU7_HEIGHT`.

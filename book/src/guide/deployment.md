@@ -44,13 +44,14 @@ docker compose -f docker-compose.yml -f docker-compose.mainnet.yml up -d
 
 Three things to change before trusting the stack with real funds:
 
-- **Pin Zebra, at 8.0.0 or later from NU8.** NU8 activates at mainnet block 3,685,000 and
-  testnet block 4,726,000, and zebra 8.0.0 is the first release that schedules it on both; zebra
-  7.x falls off the chain at activation and zecd refuses it from that height (see
-  [NU8](../quickstart.md#nu8)). The compose file in 0.11.0-rc1 still pins `zfnd/zebra:7.0.0`, so
-  change the `image:` line to `zfnd/zebra:8.0.0` before activation. The regtest tier runs
-  against 8.0.0. The tag is an example. Pin to a release you have verified; Zebra's flags can vary
-  between versions. (Zebra tags have no `v` prefix.)
+- **Pin Zebra, at 8.0.0 or later.** NU8 activated at mainnet block 3,685,000 (testnet:
+  4,726,000), and zebra 8.0.0 is the first release that schedules it on both; zebra 7.x fell off
+  the chain at activation and zecd refuses it (see [NU8](../quickstart.md#nu8)). The compose
+  file pins `zfnd/zebra:8.0.1`, the version the regtest tier runs against. The first start on
+  8.x moves zebra's state database to a version 7.x cannot read. The tag is an example: pin to a
+  release you have verified, since Zebra's flags can vary between versions, and keep it current,
+  because a Zebra release stops running at its end-of-support height. (Zebra tags have no `v`
+  prefix.)
 - **Set a real RPC password.** The shipped configs use `password = "CHANGE-ME"`. On
   mainnet zecd refuses to start while the `[rpc]` password is still that placeholder
   (case-insensitive): the RPC credential is spend authority. On testnet it starts, but

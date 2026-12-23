@@ -535,15 +535,24 @@ directory first** if you might go back. No configuration key or response shape c
 the one new key, [`[sync] enhance_pass_budget_secs`](../configuration.md#sync), defaults to the
 previous behaviour's bound.
 
-**Upgrading onto 0.11.0-rc1** is required before NU8 activates (mainnet block 3,685,000; see
-[NU8](../quickstart.md#nu8)):
+**Upgrading onto 0.11.0** is required to send on mainnet since NU8 activated (block 3,685,000;
+see [NU8](../quickstart.md#nu8)):
 
-- The node must schedule NU8: zebra 8.0.0 or zakura 1.10.0 or later. Upgrade it first; zecd
-  warns about an older node before the height and refuses it from the height on. The
-  0.11.0-rc1 compose file still names `zfnd/zebra:7.0.0`; change it.
+- The node must schedule NU8: zebra 8.0.0 or zakura 1.10.0 or later. Upgrade it first; an older
+  node fell off the chain at activation, and zecd refuses it. The 0.11.0 compose file pins
+  `zfnd/zebra:8.0.1`.
 - The wallet database takes the 0.2 wallet crates' migrations on first start, and 0.10.x cannot
   open the result. Their duration on a large existing wallet has not been measured. **Copy the
-  wallet directory first.**
+  wallet directory first.** A 0.11.0-rc1 wallet takes further migrations, and rc1 cannot open it
+  again either.
+- **Coming from 0.11.0-rc1**, no rescan is needed. Against a zebra or zakura node, rc1 recorded
+  transparent coinbase mined from NU8 on as ordinary receives. On its first start 0.11.0 looks up
+  the transparent receives mined since NU8 on the node, once, and corrects those that are
+  coinbase.
+- A wallet whose sync stopped with `SubtreeDiscontinuity` (a restore or watch-only import with an
+  older birthday) continues on its first start, with no rescan.
+- From NU8, `z_mergetoaddress` merges Sapling and Orchard-side notes in separate rounds; keep
+  calling while `remainingNotes` is non-zero.
 - From NU8, a send to a Sapling address must be funded from Sapling notes; otherwise it fails
   with `-4`.
 - No configuration key or response shape changed.

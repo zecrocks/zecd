@@ -343,6 +343,12 @@ spending transparent coinbase from having any transparent output, so sweeping it
 follow-up would pick up. A large wallet consolidates over several calls, waiting for each
 operation to finish before starting the next (sends serialize per wallet regardless).
 
+**From NU8, Sapling and Orchard-side notes merge in separate rounds** (since 0.11.0), because one
+transaction can no longer spend both. When the sources cover both, Sapling goes first and the
+other side is counted in `remainingNotes` and `remainingShieldedValue`, so repeated calls still
+finish with one note. Two cases merge one side only: a Sapling-only destination takes only
+Sapling notes, and under `FullPrivacy` any other destination takes only the Orchard side.
+
 **Parameters**
 
 | # | Name | Type | Default | Description |

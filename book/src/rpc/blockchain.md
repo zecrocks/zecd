@@ -33,12 +33,12 @@ Chain and sync overview for the routed wallet.
 ```json
 {
   "chain": "main",
-  "blocks": 3512847,
-  "headers": 3512851,
+  "blocks": 3697412,
+  "headers": 3697415,
   "bestblockhash": "0000000001a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f70819aabbcc",
   "difficulty": 1.0,
-  "time": 1751599123,
-  "mediantime": 1751598700,
+  "time": 1798007123,
+  "mediantime": 1798006980,
   "verificationprogress": 0.999998,
   "initialblockdownload": false,
   "size_on_disk": 0,
@@ -47,10 +47,10 @@ Chain and sync overview for the routed wallet.
     "5ba81b19": { "name": "Overwinter", "activationheight": 347500, "status": "active" },
     "...": "one entry per scheduled upgrade, oldest first",
     "37a5165b": { "name": "NU6.3", "activationheight": 3428143, "status": "active" },
-    "77190ad9": { "name": "NU7", "activationheight": 3543405, "status": "pending" },
-    "42e13092": { "name": "NU8", "activationheight": 3685000, "status": "pending" }
+    "77190ad9": { "name": "NU7", "activationheight": 3543405, "status": "active" },
+    "42e13092": { "name": "NU8", "activationheight": 3685000, "status": "active" }
   },
-  "consensus": { "chaintip": "37a5165b", "nextblock": "37a5165b" },
+  "consensus": { "chaintip": "42e13092", "nextblock": "42e13092" },
   "warnings": ""
 }
 ```
