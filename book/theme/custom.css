@@ -40,3 +40,13 @@
 .content main > pre {
     max-width: 100%;
 }
+
+/* Site footer (index.hbs), below the previous/next links on every page. */
+.site-footer {
+    clear: both;
+    margin-top: 3rem;
+    padding: 1.5rem 0;
+    border-top: 1px solid var(--table-border-color);
+    font-size: 0.9em;
+    text-align: center;
+}
