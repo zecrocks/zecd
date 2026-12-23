@@ -68,6 +68,7 @@ use crate::pools::{Receiver, ReceiverSet};
 use crate::sync::engine;
 use crate::tx_size;
 use crate::wallet::binding;
+use crate::wallet::coinbase_recheck::{self, CoinbaseRecheck};
 use crate::wallet::keys::{self, SeedKeeper};
 use crate::wallet::open::{self, WriteDb};
 use crate::wallet::read;
@@ -1094,6 +1095,8 @@ struct WalletActor {
     /// Set whenever the unspent set may have changed (a receive or a spend was recorded, or the
     /// wallet authored a send), so the next pass rebuilds it.
     transparent_unspent_dirty: bool,
+    /// The one-time check for coinbase that 0.11.0-rc1 recorded as ordinary receives.
+    coinbase_recheck: CoinbaseRecheck,
     transparent_preexposed: bool,
     /// Live initial-sync progress while it runs (and the final state afterward), for the
     /// heartbeat log and the `getwalletinfo`/`/status` surfaces. `None` until the first chunk;
@@ -1759,6 +1762,7 @@ async fn spawn_inner(
         transparent_set_dirty: true,
         transparent_unspent: None,
         transparent_unspent_dirty: true,
+        coinbase_recheck: CoinbaseRecheck::default(),
         transparent_preexposed: false,
         transparent_preexpose: None,
         transparent_frontier: None,
@@ -4421,6 +4425,8 @@ impl WalletActor {
             if self.transparent_unspent_dirty {
                 self.rebuild_transparent_unspent();
             }
+            // Read before the batch, so receives this version records are not looked up again.
+            self.load_coinbase_recheck();
         }
 
         // Collect whatever the previous batch started fetching. Joined here rather than polled
@@ -4515,8 +4521,94 @@ impl WalletActor {
                 "consecutive reorgs; widening the rewind margin"
             );
         }
+        // After the batch, so a lookup that fails cannot hold up the scan.
+        let rechecking = self.coinbase_recheck_step().await;
         self.update_status();
-        Ok(outcome.worked)
+        Ok(outcome.worked || rechecking)
+    }
+
+    /// Find the receives [`coinbase_recheck`] has to look up, once per run. A database that
+    /// cannot be read is retried on the next pass.
+    fn load_coinbase_recheck(&mut self) {
+        if !matches!(self.coinbase_recheck, CoinbaseRecheck::Unread) {
+            return;
+        }
+        match coinbase_recheck::candidates(&self.network, &self.engine_dir) {
+            Ok(None) => self.coinbase_recheck = CoinbaseRecheck::Done,
+            Ok(Some(queue)) => {
+                if !queue.is_empty() {
+                    info!(
+                        "checking {} transparent receive(s) mined since NU8 for coinbase that \
+                         0.11.0-rc1 did not recognise",
+                        queue.len()
+                    );
+                }
+                self.coinbase_recheck = CoinbaseRecheck::Pending { queue, repaired: 0 };
+            }
+            Err(e) => warn!("reading the transparent receives to check for coinbase: {e}"),
+        }
+    }
+
+    /// Look up the next few candidates and repair those that are coinbase. Returns whether more
+    /// can be done right away. A failed lookup goes to the back of the queue for a later pass,
+    /// and keeps the connection: the check must not cost the wallet its sync.
+    async fn coinbase_recheck_step(&mut self) -> bool {
+        let CoinbaseRecheck::Pending { queue, repaired } = &mut self.coinbase_recheck else {
+            return false;
+        };
+        let Some(client) = self.client.as_mut() else {
+            return false;
+        };
+        for _ in 0..coinbase_recheck::LOOKUPS_PER_PASS {
+            let Some(txid) = queue.pop_front() else {
+                break;
+            };
+            let checked = match tokio::time::timeout(UNARY_RPC_TIMEOUT, client.fetch_tx(txid)).await
+            {
+                Err(_) => Err(anyhow!("timed out after {UNARY_RPC_TIMEOUT:?}")),
+                Ok(Err(e)) => Err(e),
+                // Unknown or unmined: a reorg took it, and the scan records whatever replaced it.
+                Ok(Ok(None)) => Ok(false),
+                Ok(Ok(Some(fetched))) => match fetched.mined_height.map(BlockHeight::from_u32) {
+                    None => Ok(false),
+                    Some(mined) => {
+                        let branch = BranchId::for_height(&self.network, mined);
+                        Transaction::read(&fetched.data[..], branch)
+                            .map_err(anyhow::Error::from)
+                            .and_then(|tx| {
+                                tokio::task::block_in_place(|| {
+                                    coinbase_recheck::store_if_coinbase(
+                                        &self.network,
+                                        &mut self.db_data,
+                                        &tx,
+                                        mined,
+                                    )
+                                })
+                            })
+                    }
+                },
+            };
+            match checked {
+                Ok(coinbase) => *repaired += usize::from(coinbase),
+                Err(e) => {
+                    warn!("checking whether {txid} is coinbase failed, will retry: {e}");
+                    queue.push_back(txid);
+                    return false;
+                }
+            }
+        }
+        if !queue.is_empty() {
+            return true;
+        }
+        if *repaired > 0 {
+            info!("{repaired} transparent receive(s) are now recorded as coinbase");
+        }
+        // Not marking it only means the next start checks again.
+        if let Err(e) = coinbase_recheck::mark_done(&self.engine_dir) {
+            warn!("recording that the coinbase check finished: {e}");
+        }
+        self.coinbase_recheck = CoinbaseRecheck::Done;
+        false
     }
 
     /// Rebuild [`Self::transparent_scripts`] from the account's recorded transparent receivers

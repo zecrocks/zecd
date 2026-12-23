@@ -3,6 +3,7 @@
 
 pub mod actor;
 pub mod binding;
+mod coinbase_recheck;
 pub mod keys;
 pub mod open;
 pub mod read;
