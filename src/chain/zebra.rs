@@ -893,10 +893,6 @@ impl ChainSource for ZebraSource {
         let pool = match protocol {
             ShieldedPool::Sapling => "sapling",
             ShieldedPool::Orchard => "orchard",
-            // `ShieldedPool` is non-exhaustive at the librustzcash level now that Ironwood is a
-            // variant. Ironwood subtree roots are not pre-seeded (the scan-model upstream builds the
-            // Ironwood tree during `put_blocks`), so nothing calls this arm with Ironwood today; map
-            // the pool name for completeness.
             ShieldedPool::Ironwood => "ironwood",
         };
         self.subtree_roots_for_pool(pool).await

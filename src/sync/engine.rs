@@ -121,11 +121,12 @@ impl std::fmt::Display for UnrecoverableReorg {
 
 impl std::error::Error for UnrecoverableReorg {}
 
-/// Download Sapling + Orchard note-commitment subtree roots and hand them to the wallet.
-/// Run once at startup (and cheaply repeatable).
+/// Download the Sapling, Orchard and, once NU6.3 is active, Ironwood note-commitment subtree
+/// roots and hand them to the wallet. Run once at startup (and cheaply repeatable).
 pub async fn update_subtree_roots<C: ChainSource>(
     client: &mut C,
     db_data: &mut WriteDb,
+    ironwood_active: bool,
 ) -> anyhow::Result<()> {
     let sapling_roots: Vec<CommitmentTreeRoot<sapling::Node>> = client
         .subtree_roots(ShieldedPool::Sapling)
@@ -141,8 +142,26 @@ pub async fn update_subtree_roots<C: ChainSource>(
         .collect::<std::io::Result<_>>()?;
     db_data.put_sapling_subtree_roots(0, &sapling_roots)?;
 
-    let orchard_roots: Vec<CommitmentTreeRoot<MerkleHashOrchard>> = client
-        .subtree_roots(ShieldedPool::Orchard)
+    let orchard_roots = orchard_shaped_roots(client, ShieldedPool::Orchard).await?;
+    db_data.put_orchard_subtree_roots(0, &orchard_roots)?;
+
+    // A scan starts near the tip and then goes back to the birthday, and the wallet refuses a
+    // tree with subtrees missing between the two, so every completed root has to be there first.
+    if ironwood_active {
+        let ironwood_roots = orchard_shaped_roots(client, ShieldedPool::Ironwood).await?;
+        db_data.put_ironwood_subtree_roots(0, &ironwood_roots)?;
+    }
+
+    Ok(())
+}
+
+/// The completed subtree roots of `pool`, Orchard or Ironwood: both trees hash the same way.
+async fn orchard_shaped_roots<C: ChainSource>(
+    client: &mut C,
+    pool: ShieldedPool,
+) -> anyhow::Result<Vec<CommitmentTreeRoot<MerkleHashOrchard>>> {
+    let roots = client
+        .subtree_roots(pool)
         .await?
         .into_iter()
         .map(|root| {
@@ -153,16 +172,7 @@ pub async fn update_subtree_roots<C: ChainSource>(
             ))
         })
         .collect::<std::io::Result<_>>()?;
-    db_data.put_orchard_subtree_roots(0, &orchard_roots)?;
-
-    // Ironwood has no separate subtree-root seeding pass: the `dw/ironwood-scan-model` upstream
-    // populates the Ironwood note-commitment shardtree directly during `put_blocks` (received
-    // Ironwood notes are stored as blocks are scanned), and it exposes no `put_ironwood_subtree_roots`
-    // API to pre-seed roots from `z_getsubtreesbyindex "ironwood"` the way Sapling/Orchard do. On
-    // the short regtest chain this is equivalent; a from-genesis scan builds the tree. If upstream
-    // later adds an Ironwood subtree-root writer, reinstate a pass here (gated on NU6.3 being active).
-
-    Ok(())
+    Ok(roots)
 }
 
 /// The wallet's transparent receive-matching set: every *recorded* receiver (an `addresses` row -
@@ -1566,6 +1576,111 @@ mod tests {
             "chain A fully scanned"
         );
         (db_data, frontier, frontier_at_1)
+    }
+
+    /// A placeholder root for completed Ironwood subtree `i`, so that no test has to append
+    /// 65,536 leaves per subtree.
+    fn ironwood_subtree_root(i: u32) -> MerkleHashOrchard {
+        MerkleHashOrchard::from_cmx(
+            &ExtractedNoteCommitment::from_bytes(&cmx_bytes(0x1F, i)).unwrap(),
+        )
+    }
+
+    /// An Ironwood tree of six completed subtrees and five more commitments.
+    fn ironwood_frontier_after_six_subtrees() -> OrchardFrontier {
+        use incrementalmerkletree::{Hashable as _, Level, Position};
+        let pair = |i| {
+            MerkleHashOrchard::combine(
+                Level::from(16),
+                &ironwood_subtree_root(i),
+                &ironwood_subtree_root(i + 1),
+            )
+        };
+        let first_four = MerkleHashOrchard::combine(Level::from(17), &pair(0), &pair(2));
+        let leaf = ironwood_subtree_root(100);
+        // The last position is 6 * 65,536 + 4: one ommer per set bit (2, 17, 18), lowest first.
+        Frontier::from_parts(
+            Position::from(6 * 65_536 + 4),
+            leaf,
+            vec![leaf, pair(4), first_four],
+        )
+        .unwrap()
+    }
+
+    /// Scan one block at `height` that adds a single Ironwood commitment to `before`.
+    fn scan_ironwood_block(
+        db_data: &mut WriteDb,
+        height: u32,
+        before: OrchardFrontier,
+    ) -> anyhow::Result<ScanOutcome> {
+        let prev = fake_hash(0xA1, height - 1);
+        let mut block = compact_block(
+            height,
+            fake_hash(0xA1, height),
+            prev,
+            cmx_bytes(0x1A, height),
+            0,
+        );
+        block.vtx[0].ironwood_actions = std::mem::take(&mut block.vtx[0].actions);
+        block
+            .chain_metadata
+            .as_mut()
+            .unwrap()
+            .ironwood_commitment_tree_size = u32::try_from(before.tree_size()).unwrap() + 1;
+        let mut cache = MemBlockCache::new();
+        cache.push(BlockHeight::from_u32(height), block.encode_to_vec());
+        let from = ChainState::new(
+            BlockHeight::from_u32(height - 1),
+            BlockHash(prev),
+            Frontier::empty(),
+            Frontier::empty(),
+            before,
+        );
+        scan_blocks(
+            &crate::network::regtest(),
+            &cache,
+            db_data,
+            &from,
+            &range(height, height + 1),
+            REORG_BASE_MARGIN,
+        )
+    }
+
+    /// The scan takes the newest blocks first and then goes back to the birthday. Once Ironwood
+    /// had completed a few subtrees, that left a gap in the wallet's Ironwood tree, and every
+    /// wallet with an older birthday stopped for good on `SubtreeDiscontinuity`. Seeding the
+    /// completed roots closes the gap, for a wallet already stuck on it too.
+    #[test]
+    fn seeded_ironwood_roots_let_historic_blocks_scan_after_the_tip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = crate::wallet::open::init_dbs(crate::network::regtest(), dir.path()).unwrap();
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(BlockHeight::from_u32(10), BlockHash(fake_hash(0xA1, 10))),
+            None,
+        );
+        db.create_account("t", &SecretVec::new(vec![1u8; 64]), &birthday, None)
+            .unwrap();
+        db.update_chain_tip(BlockHeight::from_u32(40)).unwrap();
+        scan_ironwood_block(&mut db, 40, ironwood_frontier_after_six_subtrees()).unwrap();
+
+        let stuck = scan_ironwood_block(&mut db, 11, Frontier::empty())
+            .err()
+            .expect("the reported failure");
+        assert!(
+            stuck.to_string().contains("SubtreeDiscontinuity"),
+            "{stuck}"
+        );
+
+        let roots: Vec<_> = (0..6)
+            .map(|i| {
+                CommitmentTreeRoot::from_parts(
+                    BlockHeight::from_u32(20 + i),
+                    ironwood_subtree_root(i),
+                )
+            })
+            .collect();
+        db.put_ironwood_subtree_roots(0, &roots).unwrap();
+        scan_ironwood_block(&mut db, 11, Frontier::empty()).expect("the gap is closed");
     }
 
     /// The rewind margin decides how far one reorg round trip walks back, and doubling it is

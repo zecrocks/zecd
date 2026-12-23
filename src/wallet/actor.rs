@@ -8242,7 +8242,11 @@ async fn prepare_client<C: ChainSource>(
             return Err(anyhow!("{why}"));
         }
         if !*roots_synced {
-            engine::update_subtree_roots(client, db_data).await?;
+            // Asked only once the pool exists: a node need not answer for it before that.
+            let ironwood_active = network
+                .activation_height(NetworkUpgrade::Nu6_3)
+                .is_some_and(|h| info.tip_height.is_none_or(|tip| tip >= u32::from(h)));
+            engine::update_subtree_roots(client, db_data, ironwood_active).await?;
             *roots_synced = true;
         }
         Ok::<ServerInfo, anyhow::Error>(info)

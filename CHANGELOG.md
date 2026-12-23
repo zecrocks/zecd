@@ -51,6 +51,13 @@ changed.
   shielded and transparent funds received before NU8 after it activates.
 
 ### Fixed
+- **A wallet with an older birthday syncs on mainnet again.** The scan takes the newest blocks
+  first and then goes back to the birthday. zecd did not load the Ironwood tree's completed
+  subtree roots, so once that tree had grown past its first few subtrees, going back failed with
+  `SubtreeDiscontinuity { attempted_insertion_range: 0..1, .. }` on every pass, and a rescan
+  stopped at the same block. Restores and watch-only imports from before about NU6.3 were
+  affected, on every backend. A wallet stuck this way continues on its first start, with no
+  rescan.
 - **Transparent coinbase mined from NU8 on is recognised as coinbase.** Such a transaction no
   longer carries the input that marked it, so against a zebra or zakura node 0.11.0-rc1 counted it
   as spendable before it matured, and `z_shieldcoinbase` could not find it. Wallets on lightwalletd
