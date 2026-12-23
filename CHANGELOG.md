@@ -5,6 +5,64 @@ All notable changes to zecd are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com), and this
 project adheres to [Semantic Versioning](https://semver.org).
 
+## [0.11.0] - 2026-12-23
+
+The 0.11.0 line, first released as `0.11.0-rc1`. Everything below is relative to 0.10.0; the
+release-candidate section that follows is kept for history.
+
+NU8 support, on the Zakura Common 7.0 crates. NU8 activated on mainnet at block 3,685,000 on
+2026-12-17. From that block 0.10.0 and earlier build transactions that upgraded nodes reject, so
+every mainnet wallet needs this release to send. No configuration key, RPC or response shape
+changed.
+
+**Read before deploying.**
+- Upgrade the node too: zebra 8.0.0 or zakura 1.10.0 or later. An older node (zebra 7.x,
+  zebra 8.0.0-rc.1, zakura 1.9 and earlier) fell off the chain at activation, and zecd refuses it.
+- The wallet database takes the 0.2 wallet crates' migrations on first start and does not open
+  under 0.10.0 again. 0.11.0-rc1 wallets take further migrations and do not open under rc1 again.
+  The migration of a large existing wallet has not been timed. Copy the wallet directory first if
+  you might need to go back.
+- A wallet that 0.11.0-rc1 ran against a zebra or zakura node is repaired on its first start: see
+  the coinbase entry under Fixed. No rescan is needed.
+
+### Added
+- **NU8.** From mainnet block 3,685,000 and testnet block 4,726,000, transactions commit to the
+  NU8 consensus branch id (`0x42e13092`). `getnetworkinfo.protocolversion` reports 170210 on
+  mainnet and 170200 on testnet (ZIP 280), and `getblockchaininfo.upgrades` lists NU8. On
+  regtest it is opt-in through `ZECD_REGTEST_NU8_HEIGHT`, which must be above
+  `ZECD_REGTEST_NU7_HEIGHT`.
+
+### Changed
+- **Zakura Common 7.0.1-rc.3.** The crypto and protocol crates move from 5.4 to 7.0.1-rc.3, the
+  wallet layer to `zakura-client-backend` 0.2.0-rc.9, `zakura-client-sqlite` 0.2.0-rc.10 and
+  `zakura-pczt` 0.2.0-rc.8, and `zakura-zcash-script` to 0.0.4. 7.0 is the first family that
+  schedules NU8. Viewing keys and addresses encode exactly as before, so `keys.toml` pins keep
+  matching.
+- **From NU8 a transaction with Sapling outputs spends only Sapling funds.** An Orchard-funded
+  send to a Sapling address fails with `-4` rather than crossing pools. A newly issued default
+  address leaves out its Sapling receiver where an Orchard one is available.
+- **From NU8 `z_mergetoaddress` merges Sapling and Orchard-side notes in separate rounds**,
+  because one transaction can no longer spend both. Sapling goes first, and the other side is
+  counted in `remainingNotes` and `remainingShieldedValue`, so repeated calls still finish with
+  one note.
+- **The example compose stack runs zebra 8.0.1.** Its previous pin, 7.0.0, cannot follow NU8. The
+  first start moves zebra's state database to a version 7.x cannot read.
+- **The regtest tier runs against zebra 8.0.1 and zakura 1.10.2**, and a new test spends
+  shielded and transparent funds received before NU8 after it activates.
+
+### Fixed
+- **Transparent coinbase mined from NU8 on is recognised as coinbase.** Such a transaction no
+  longer carries the input that marked it, so against a zebra or zakura node 0.11.0-rc1 counted it
+  as spendable before it matured, and `z_shieldcoinbase` could not find it. Wallets on lightwalletd
+  were not affected. On its first start 0.11.0 looks up the transparent receives mined since NU8 on
+  the node, once, and corrects those that rc1 recorded wrongly.
+
+### Security
+- `RUSTSEC-2026-0620` (`curve25519-dalek` 4.1.3, reached through `age` 0.12) is accepted with a
+  documented exception: the affected AVX-512 backend is compiled only by nightly toolchains,
+  and every zecd build uses stable. `serde_json` moves to 1.0.157 for RUSTSEC-2026-0649, -0650
+  and -0659.
+
 ## [0.11.0-rc1] - 2026-12-15
 
 NU8 support, on the Zakura Common 7.0 crates. No configuration key, RPC or response shape
